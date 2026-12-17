@@ -238,7 +238,7 @@ Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $extractDir | Out-Null
 Copy-Item -Path "$sourceRoot*" -Destination $extractDir -Recurse -Force
 
-Dismount-DiskImage -ImagePath $isoPath
+Dismount-DiskImage -ImagePath $isoPath | Out-Null
 
 # ── 2b. Report the actual OS edition/version/build being serviced ────────
 # Read straight from the source image's own metadata rather than hardcoding
@@ -250,7 +250,10 @@ Dismount-DiskImage -ImagePath $isoPath
 try {
     $sourceImage = Join-Path $extractDir "sources\install.esd"
     if (-not (Test-Path $sourceImage)) { $sourceImage = Join-Path $extractDir "sources\install.wim" }
-    $wimInfo = Get-WindowsImage -ImagePath $sourceImage -Index 1 -ErrorAction Stop
+    # Report the edition this build actually ships (Pro), not index 1 (usually Home).
+    $proIdx  = (Get-WindowsImage -ImagePath $sourceImage -ErrorAction Stop | Where-Object { $_.ImageName -eq "Windows 11 Pro" } | Select-Object -First 1).ImageIndex
+    if (-not $proIdx) { $proIdx = 1 }
+    $wimInfo = Get-WindowsImage -ImagePath $sourceImage -Index $proIdx -ErrorAction Stop
     Write-Host "==> Detected: $($wimInfo.ImageName) - Build $($wimInfo.Version)"
 } catch {
     Write-Host "==> Could not read source image version info (non-fatal): $_" -ForegroundColor Yellow
