@@ -11,7 +11,7 @@
          ADK "Deployment Tools" via winget and locates it.
       3. Runs build-windows.ps1 (auto-downloading the latest Windows 11,
          English International, 64-bit — see build-windows.ps1's
-         -WinSkuId header for what that SKU id resolves to), writing the
+         -Language header — resolved live, never a stale SKU), writing the
          finished Win11-Minimal.iso straight into your Downloads folder
          (override with -OutDir).
 
@@ -345,7 +345,11 @@ $form.Add_Shown({
     $script:job = Start-Job -Name "BuildIso" -ScriptBlock {
         param($BuildScript, $BuildArgs)
         try {
+            $global:LASTEXITCODE = 0
             & $BuildScript @BuildArgs *>&1 | ForEach-Object { Write-Output $_.ToString() }
+            # build-windows.ps1 reports pre-flight failures via `exit 1`, which
+            # doesn't throw — check the exit code so the GUI can't say "Done."
+            if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 exited with code $LASTEXITCODE" }
             Write-Output "GUI_BUILD_DONE_OK"
         } catch {
             Write-Output "GUI_BUILD_DONE_FAIL: $($_.Exception.Message)"

@@ -37,9 +37,10 @@
          removed offline, so it gets a GUARANTEED install: winget first, then a
          fallback to its official signed installer from GitHub (latest resolved
          via the GitHub API, run silently), and it's set as the default browser
-         via SetUserFTA. Plus best-effort/non-fatal extra apps via winget:
-         Google Chrome, Git for Windows (required by Claude Code), Claude Code,
-         and opencode — plus the .NET Desktop Runtime, a prerequisite several
+         via SetUserFTA. Plus extra apps via winget (with direct-installer
+         fallbacks where noted): Google Chrome, Git for Windows (required by
+         Claude Code), Claude Code (fallback: claude.ai/install.ps1), opencode,
+         and T3 Code (fallback: GitHub release) — plus the .NET Desktop Runtime, a prerequisite several
          modern app installs need. Explorer remains the file manager (no
          override). winget is kept in the image (slim-image.ps1 no longer
          removes DesktopAppInstaller) specifically so these can install.
@@ -52,9 +53,11 @@
          GPU driver (the one that actually matters on a gaming box) is
          fetched straight from the vendor: NVIDIA's latest Game Ready Driver
          resolved + silent-installed via NVIDIA's public lookup API, Intel's
-         official Driver & Support Assistant via winget, and AMD's auto-detect
-         installer staged on the desktop (AMD has no unattended path). Vendor
-         detected live via Win32_VideoController; all best-effort/non-fatal.
+         official Driver & Support Assistant via winget, and AMD Adrenalin
+         (latest link resolved from amd.com) silent-installed with -INSTALL.
+         Runs after a Windows Update driver pass; vendor detected by PCI
+         vendor ID; all best-effort/non-fatal. Then all current Windows
+         updates install, and the machine restarts once if anything needs it.
       9. Boot loader + first-boot Big Picture launch. A fullscreen, topmost
          "GAMING" splash (Show-BootLoader.ps1) covers the desktop for the whole
          first-boot install phase, showing a spinning progress ring and a live
@@ -81,6 +84,11 @@
         fetch from WU would normally fail — slim-image.ps1 already baked
         NetFx3 into the image offline specifically to avoid that.
 #>
+
+param(
+    # Skip the automatic restart at the end (useful when re-running by hand).
+    [switch]$NoReboot
+)
 
 $ErrorActionPreference = "Continue"
 $LogFile = Join-Path $env:ProgramData "first-boot-tweaks.log"
@@ -173,9 +181,16 @@ function Install-WingetApp {
     Write-Log "  Installing $Name ($Id)..."
     Set-BootStatus "Installing $Name..."
     try {
-        & $script:WingetExe install --id $Id -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Log "    $Name installed."; return $true }
-        Write-Log "    $Name install returned exit code $LASTEXITCODE (non-fatal, continuing)." "Yellow"; return $false
+        # --source winget: the Store (msstore source) is removed from this image,
+        # and a failing msstore search can make winget return non-zero even when
+        # the winget-source package installed fine.
+        $out = & $script:WingetExe install --id $Id -e --source winget --silent `
+            --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1
+        $code = $LASTEXITCODE
+        # 0 = installed; 0x8A15002B (-1978335189) = already installed / no newer version.
+        if ($code -eq 0 -or $code -eq -1978335189) { Write-Log "    $Name installed."; return $true }
+        $tail = ($out | Where-Object { "$_".Trim() } | Select-Object -Last 3) -join " | "
+        Write-Log "    $Name install returned exit code $code (non-fatal, continuing). winget: $tail" "Yellow"; return $false
     } catch {
         Write-Log "    $Name install failed (non-fatal, continuing): $_" "Yellow"; return $false
     }
@@ -196,13 +211,54 @@ function Install-WingetApp {
 # all first-party vendor installers this script downloads and runs itself
 # (NVIDIA/AMD/.NET/Steam/Helium — never arbitrary user content), so unblocking
 # them immediately after download is safe.
+#
+# Prefers Windows' built-in curl.exe (fast, retries, resumable) over
+# Invoke-WebRequest, which is very slow for multi-hundred-MB driver packages on
+# Windows PowerShell 5.1. -Referer is required by some vendor CDNs: AMD's
+# drivers.amd.com redirects any request without an amd.com Referer to an
+# "incomplete download" HTML page instead of serving the installer.
 function Get-File {
-    param([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 600)
-    $old = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
-    try { Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec }
-    finally { $ProgressPreference = $old }
+    param([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 600, [string]$Referer)
+    Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $curl) {
+        $curlArgs = @("-fsSL", "--retry", "3", "--retry-delay", "5", "--connect-timeout", "30",
+                  "--max-time", "$TimeoutSec", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "-o", $OutFile)
+        if ($Referer) { $curlArgs += @("-e", $Referer) }
+        & $curl @curlArgs $Uri
+        if ($LASTEXITCODE -ne 0) { throw "curl.exe failed (exit $LASTEXITCODE) downloading $Uri" }
+    } else {
+        $old = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        $headers = @{}
+        if ($Referer) { $headers["Referer"] = $Referer }
+        try { Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec -Headers $headers }
+        finally { $ProgressPreference = $old }
+    }
+    if (-not (Test-Path $OutFile) -or (Get-Item $OutFile).Length -lt 1024) {
+        throw "Download of $Uri produced no usable file."
+    }
     Unblock-File -Path $OutFile -ErrorAction SilentlyContinue
+}
+
+# AMD has no version-less installer URL, so resolve the CURRENT Adrenalin
+# minimal-setup link from AMD's own drivers page at runtime (it's embedded in
+# the page HTML). Falls back to a pinned, verified-working link if the page
+# layout changes. Downloads from drivers.amd.com MUST send an amd.com Referer
+# (see Get-File). Pinned fallback last verified 2026-12-17: 26.12.1.
+$script:AmdReferer     = "https://www.amd.com/en/support/download/drivers.html"
+$script:AmdFallbackUrl = "https://drivers.amd.com/drivers/installer/26.20/whql/amd-software-adrenalin-edition-26.12.1-minimalsetup-261214_web.exe"
+function Get-AmdInstallerUrl {
+    try {
+        $html = (Invoke-WebRequest -Uri $script:AmdReferer -UseBasicParsing -TimeoutSec 60 `
+            -UserAgent "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").Content
+        $m = [regex]::Match($html, 'https://drivers\.amd\.com/drivers/installer/[^"''\s]*minimalsetup[^"''\s]*\.exe')
+        if ($m.Success) { return $m.Value }
+        Write-Log "    Could not find the Adrenalin link on amd.com — using the pinned fallback." "Yellow"
+    } catch {
+        Write-Log "    amd.com lookup failed ($_) — using the pinned fallback." "Yellow"
+    }
+    return $script:AmdFallbackUrl
 }
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -399,7 +455,8 @@ New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Force
 foreach ($kv in @{ AllowTelemetry = 0; MaxTelemetryAllowed = 0 }.GetEnumerator()) {
     New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name $kv.Key -Value $kv.Value -PropertyType DWord -Force | Out-Null
 }
-New-ItemProperty -Path "HKCU:\SOFTWARE\Policies\Microsoft\Windows\AppCompat" -Name "AITEnable" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat" -Force -ErrorAction SilentlyContinue | Out-Null
+New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat" -Name "AITEnable" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 # EventTranscript is the always-on diagnostic logging pipe that keeps
 # running even with AllowTelemetry=0 (Windows 11 Pro's real floor — see the
 # sibling Win11-Install project's debloat-lockdown.ps1 header for why 0
@@ -494,8 +551,17 @@ Write-Log "  Set Win32PrioritySeparation/Games task priority, HAGS, Game Mode, G
 # cause of controller/headset dropouts).
 Write-Log "=== Power plan (performance) ==="
 $ultimateGuid = "e9a42b02-d5df-448d-aa00-03f14749eb61"
-& powercfg /duplicatescheme $ultimateGuid 2>$null | Out-Null
-$active = & powercfg /setactive $ultimateGuid 2>$null
+# /duplicatescheme creates a copy under a NEW GUID (the template GUID itself
+# usually can't be activated on Pro), so activate the GUID it prints. Reuse an
+# existing "Ultimate Performance" scheme on re-runs instead of piling up copies.
+$upGuid = $null
+$existing = (& powercfg /list) | Select-String "Ultimate Performance" | Select-Object -First 1
+if ($existing -and "$existing" -match '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})') { $upGuid = $Matches[1] }
+if (-not $upGuid) {
+    $dup = (& powercfg /duplicatescheme $ultimateGuid 2>$null) -join " "
+    if ($dup -match '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})') { $upGuid = $Matches[1] }
+}
+if ($upGuid) { & powercfg /setactive $upGuid 2>$null | Out-Null } else { $global:LASTEXITCODE = 1 }
 if ($LASTEXITCODE -ne 0) {
     & powercfg /setactive SCHEME_MIN 2>$null | Out-Null   # High performance
     Write-Log "  Ultimate Performance unavailable on this SKU — set High Performance." "Yellow"
@@ -528,6 +594,465 @@ New-Item -Path $PersonalizePath -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path $PersonalizePath -Name "AppsUseLightTheme" -Value 0 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $PersonalizePath -Name "SystemUsesLightTheme" -Value 0 -PropertyType DWord -Force | Out-Null
 Write-Log "  Set apps + system theme to dark."
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3d. FOOTPRINT REDUCTION — non-gaming Automatic services
+# ═══════════════════════════════════════════════════════════════════════════
+# Measured via a live process/service audit on the test VM (2026-07-25):
+# ~97 processes / 2.28GB just for the OS + a not-yet-fully-loaded Steam.
+# These are Automatic-start services with no gaming relevance, confirmed
+# present in that audit's running-services list. Explicitly NOT touched:
+# webthreatdefusersvc (Defender SmartScreen — this project's Defender
+# safety net covers it) and WpnService/WpnUserService (Defender alert
+# toasts may depend on push notifications).
+Write-Log "=== Footprint reduction: non-gaming services ==="
+# Second batch (added with the telemetry-free pass) — all confirmed
+# gaming-irrelevant and safe to disable on a single-purpose console box.
+# CDPUserSvc and other per-user (per-session) services carry a random
+# _xxxxx suffix, so match those by prefix rather than exact name.
+$FootprintServices = @(
+    "TrkWks"        # Distributed Link Tracking
+    "SysMain"       # Superfetch — little gain on an SSD gaming box
+    "Spooler"       # Print Spooler — no printer use case
+    "CDPSvc"        # Connected Devices Platform (Phone Link)
+    "MapsBroker"    # Downloaded Maps Manager
+    "lfsvc"         # Geolocation
+    "RetailDemo"    # Retail demo mode
+    "WalletService" # Microsoft Wallet
+    "Fax"           # Fax
+    "PhoneSvc"      # Phone / telephony state
+    "WbioSrvc"      # Windows Biometric (no fingerprint/face on this box)
+    "SEMgrSvc"      # Payments & NFC/SE Manager
+    "SCardSvr"      # Smart Card
+    "ScDeviceEnum"  # Smart Card Device Enumeration
+    "SmsRouter"     # Windows SMS Router
+    "PcaSvc"        # Program Compatibility Assistant (also telemetry-adjacent)
+    "RemoteRegistry"
+)
+foreach ($svc in $FootprintServices) {
+    Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+    Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+}
+# Per-user template services (disable the template so new sessions don't spawn them)
+foreach ($tmpl in @("CDPUserSvc", "MessagingService", "PimIndexMaintenanceSvc", "UserDataSvc", "UnistoreSvc")) {
+    Get-Service -Name "$tmpl*" -ErrorAction SilentlyContinue | ForEach-Object {
+        Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
+        Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
+    }
+}
+Write-Log "  Disabled non-gaming services (link tracking, Superfetch, Spooler, Connected Devices, Maps, Geolocation, RetailDemo, Wallet, Fax, Telephony, Biometric, NFC/SmartCard, SMS, PCA, RemoteRegistry + per-user Messaging/Contacts/UserData template services)."
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3d-net. CONNECTIVITY & WINGET READINESS — gate before anything downloads
+# ═══════════════════════════════════════════════════════════════════════════
+# Everything below (drivers, Steam, browser, apps) needs the network up AND
+# winget resolvable. Neither is guaranteed this early in first boot, so wait
+# for them explicitly here — this is what makes the installs below actually run
+# instead of silently no-op'ing (the "nothing installed" bug).
+Write-Log "=== Waiting for network ==="
+$script:HaveNetwork = Wait-ForNetwork -TimeoutSec 300
+if ($script:HaveNetwork) {
+    Write-Log "  Network is up."
+} else {
+    Write-Log "  No internet after 5 min — downloads/installs will be SKIPPED. Connect to a network (OOBE should have shown the Wi-Fi/network page; a wired LAN cable also works) and re-run C:\Windows\Setup\Scripts\first-boot-tweaks.ps1 to finish app setup." "Red"
+}
+Write-Log "=== Resolving winget ==="
+$script:WingetExe = Resolve-WingetExe -TimeoutSec 240
+if ($script:WingetExe) {
+    Write-Log "  winget resolved at: $script:WingetExe"
+} else {
+    Write-Log "  winget could not be resolved at first boot — winget-only apps (Chrome, Git, Claude Code, opencode) will be skipped; Steam/Helium fall back to their direct installers." "Yellow"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3d-2. .NET DESKTOP RUNTIME — prerequisite for modern WinUI/WPF apps
+# ═══════════════════════════════════════════════════════════════════════════
+# Several current and future app installs on this image are built on WinUI 3
+# or WPF and need the .NET Desktop Runtime — it is NOT part of Windows and NOT
+# bundled by most app installers, so without it those apps fail to launch with
+# a "You must install or update .NET to run this application" dialog. winget
+# doesn't reliably carry every current .NET channel, so this fetches
+# Microsoft's official evergreen redirector link for the latest 10.0.x Windows
+# x64 build — aka.ms/dotnet/<channel>/... always resolves to the newest release
+# in that channel, so this never goes stale the way a pinned version URL would
+# — and installs it silently. Non-fatal: a failure here doesn't block first boot.
+Write-Log "=== .NET Desktop Runtime ==="
+if ($script:HaveNetwork) {
+    try {
+        $dotnetExe = Join-Path $env:TEMP "windowsdesktop-runtime-win-x64.exe"
+        Set-BootStatus "Downloading .NET Desktop Runtime..."
+        Get-File -Uri "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe" -OutFile $dotnetExe -TimeoutSec 300
+        Set-BootStatus "Installing .NET Desktop Runtime..."
+        $p = Start-Process -FilePath $dotnetExe -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
+        Write-Log "  .NET Desktop Runtime installer exit code: $($p.ExitCode) (0 or 3010 = success)." $(if ($p.ExitCode -in 0, 3010) { "Green" } else { "Yellow" })
+    } catch {
+        Write-Log "  .NET Desktop Runtime install failed (non-fatal): $_" "Yellow"
+        Write-Log "  Install manually later from https://dotnet.microsoft.com/download/dotnet/10.0" "Cyan"
+    }
+} else {
+    Write-Log "  No network — skipping .NET Desktop Runtime install." "Yellow"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3e-0. DRIVER UPDATES — Windows Update driver catalog now + a weekly check
+# ═══════════════════════════════════════════════════════════════════════════
+# Runs BEFORE the vendor GPU step: it gives every device (GPU included) a
+# baseline WHQL driver first, so the vendor step below sees real adapter names
+# and installs the newest driver on top. Everything else the machine needs —
+# chipset, NIC, Bluetooth, storage, the motherboard audio codec — normally
+# arrives through Windows Update, which section 3 turned off.
+# Update-Drivers.ps1 restores JUST the driver path (it drives the Windows
+# Update Agent COM API filtered to Type='Driver', so it never pulls a feature
+# or quality OS update) and briefly starts wuauserv only for the query, then
+# puts it back to Disabled. Two things happen here:
+#   1. Run it once now (-Auto) to install any drivers the image is missing.
+#   2. Register a WEEKLY task that silently installs any offered drivers
+#      (-Auto -SkipDisplay). Display drivers are excluded from the weekly run
+#      so Windows Update can never replace the newer vendor GPU driver.
+Write-Log "=== Driver updates (WU driver catalog, WU otherwise off) ==="
+try {
+    $DriverDir    = Join-Path $env:ProgramData "DriverUpdate"
+    New-Item -ItemType Directory -Path $DriverDir -Force | Out-Null
+    $SrcUpdater   = "C:\Windows\Setup\Scripts\Update-Drivers.ps1"
+    $DriverScript = Join-Path $DriverDir "Update-Drivers.ps1"
+    if (Test-Path $SrcUpdater) {
+        Copy-Item -Path $SrcUpdater -Destination $DriverScript -Force
+        Write-Log "  Staged Update-Drivers.ps1 to $DriverScript."
+
+        # 1. One-off unattended pass now (all drivers, display included). Only
+        #    worth attempting if the network came up earlier; otherwise the
+        #    weekly task will get to it. Non-fatal either way.
+        if ($script:HaveNetwork) {
+            Write-Log "  Running a one-off driver install pass (-Auto)..."
+            Set-BootStatus "Checking Windows Update for chipset/NIC/audio driver updates..."
+            $p = Start-Process -FilePath "powershell.exe" `
+                -ArgumentList @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$DriverScript`"", "-Auto") `
+                -Wait -PassThru -WindowStyle Hidden
+            Write-Log "    Driver install pass exit code: $($p.ExitCode) (see $DriverDir\driver-update.log for detail)."
+        } else {
+            Write-Log "  No network — skipping the one-off driver pass; the weekly task will handle it." "Yellow"
+        }
+
+        # 2. Weekly check. Hardware should stay current with no fuss, so the
+        #    weekly task runs -Auto: it silently installs any offered drivers
+        #    straight away (Highest so the COM installer, which needs admin, can
+        #    run). Hidden window; nothing to click.
+        $taskUser = "$env:USERDOMAIN\$env:USERNAME"
+        try {
+            $drvAction    = New-ScheduledTaskAction -Execute "powershell.exe" `
+                -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$DriverScript`" -Auto -SkipDisplay"
+            # RandomDelay (a TRIGGER property) spreads the run off a hard 1PM spike.
+            $drvTrigger   = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 1:00PM -RandomDelay ([TimeSpan]::FromMinutes(30))
+            $drvPrincipal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
+            # StartWhenAvailable makes a powered-off box catch up its missed run
+            # the next time it's on.
+            $drvSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(2))
+            Register-ScheduledTask -TaskName "MinimalGaming-DriverCheck" -Action $drvAction -Trigger $drvTrigger `
+                -Principal $drvPrincipal -Settings $drvSettings -Force -ErrorAction Stop | Out-Null
+            Write-Log "  Registered weekly task 'MinimalGaming-DriverCheck' (Sundays ~1PM) to auto-install any offered driver updates."
+        } catch {
+            Write-Log "  Could not register the weekly driver-check task (non-fatal): $_" "Yellow"
+        }
+    } else {
+        Write-Log "  Update-Drivers.ps1 not found in Setup\Scripts — skipping driver-update setup." "Yellow"
+    }
+} catch {
+    Write-Log "  Driver-update setup failed (non-fatal): $_" "Yellow"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3e. LATEST GPU DRIVERS — fetch straight from the vendor (WU is disabled here)
+# ═══════════════════════════════════════════════════════════════════════════
+# Because Windows Update is turned OFF above, Windows won't pull GPU drivers
+# from its online driver catalog the way a normal install does — so on a
+# gaming box, the one driver that actually matters has to be fetched here.
+# GPU vendors ONLY by design (no chipset/NIC/audio); detected live via
+# Win32_VideoController. Every branch is best-effort / NON-FATAL: any failure
+# logs a manual download link and first boot keeps going.
+Write-Log "=== Latest GPU drivers ==="
+$gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -and $_.PNPDeviceID -like "PCI\*" })
+if (-not $gpus) {
+    Write-Log "  No PCI display adapter detected (VM / basic display adapter?) — skipping GPU driver fetch." "Yellow"
+} else {
+    # Map each detected adapter to a vendor bucket (a box can have an iGPU +
+    # dGPU, so more than one may fire).
+    #
+    # Vendor is keyed off the PCI VENDOR ID in PNPDeviceID, not the adapter
+    # name: on a fresh install with no GPU driver yet, Win32_VideoController
+    # reports "Microsoft Basic Display Adapter" / "(Standard display types)",
+    # so name matching found nothing and the whole GPU step silently skipped
+    # on exactly the machines that need it. The model name (needed for the
+    # NVIDIA lookup) comes from the driver if one is present, else from the
+    # public PCI ID database (pci-ids.ucw.cz) keyed by device ID.
+    $script:PciIds = $null
+    function Get-PciDeviceName {
+        param([string]$PnpId)
+        if ($PnpId -notmatch 'VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})') { return $null }
+        $ven = $Matches[1].ToLower(); $dev = $Matches[2].ToLower()
+        if (-not $script:HaveNetwork) { return $null }
+        try {
+            if (-not $script:PciIds) {
+                $idsFile = Join-Path $env:TEMP "pci.ids"
+                Get-File -Uri "https://pci-ids.ucw.cz/v2.2/pci.ids" -OutFile $idsFile -TimeoutSec 120
+                $script:PciIds = Get-Content -Path $idsFile -Encoding UTF8
+            }
+            $inVendor = $false
+            foreach ($line in $script:PciIds) {
+                if ($line -match "^$ven\s") { $inVendor = $true; continue }
+                if ($inVendor) {
+                    if ($line -match '^[0-9a-f]{4}\s') { break }              # next vendor
+                    if ($line -match "^\t$dev\s+(.+)$") {
+                        $n = $Matches[1]
+                        if ($n -match '\[(.+?)\]') { return $Matches[1] }   # "AD104 [GeForce RTX 4070]" -> "GeForce RTX 4070"
+                        return $n
+                    }
+                }
+            }
+        } catch {
+            Write-Log "    PCI ID lookup failed (non-fatal): $_" "Yellow"
+        }
+        return $null
+    }
+    $vendors = @{}
+    foreach ($g in $gpus) {
+        $name = $g.Name
+        if ($name -match "Basic Display|Basic Render" -or -not $name) {
+            $resolved = Get-PciDeviceName -PnpId $g.PNPDeviceID
+            if ($resolved) { $name = $resolved }
+        }
+        if     ($g.PNPDeviceID -match "VEN_10DE") { $vendors["NVIDIA"] = $name }
+        elseif ($g.PNPDeviceID -match "VEN_1002") { $vendors["AMD"]    = $name }
+        elseif ($g.PNPDeviceID -match "VEN_8086") { $vendors["Intel"]  = $name }
+    }
+    if (-not $vendors.Count) {
+        Write-Log "  Display adapter(s) found but vendor unrecognized: $($gpus.Name -join ', '). Skipping." "Yellow"
+    } else {
+        Write-Log "  Detected GPU vendor(s): $($vendors.Keys -join ', ')"
+    }
+
+    # ── NVIDIA — latest Game Ready Driver via NVIDIA's public lookup API ───────
+    # No NVIDIA GPU driver ships in winget, so resolve the newest Game Ready
+    # Driver straight from NVIDIA's public driver-lookup API (the same endpoints
+    # the open-source TinyNvidiaUpdateChecker uses). The product-series / product
+    # IDs are DISCOVERED from the detected adapter name at runtime — only the OS
+    # id and the API URLs are constants — so a brand-new card generation needs no
+    # code change. Fragile by nature (it's an undocumented public API): if NVIDIA
+    # changes it, the whole block just logs the manual link and moves on.
+    if ($script:HaveNetwork -and $vendors.ContainsKey("NVIDIA")) {
+        $nvName = $vendors["NVIDIA"]
+        Write-Log "  [NVIDIA] $nvName — resolving latest Game Ready Driver..."
+        try {
+            # Endpoint needs the ".aspx" suffix (the extensionless form now 404s
+            # to an HTML "page not found"), and the values live one level deeper
+            # than LookupValues: <LookupValueSearch><LookupValues><LookupValue>.
+            $lookupBase = "https://www.nvidia.com/Download/API/lookupValueSearch.aspx"
+            function Get-NvLookup {
+                param([int]$TypeID, [string]$ParentID)
+                $uri = "$lookupBase`?TypeID=$TypeID"
+                if ($ParentID) { $uri += "&ParentID=$ParentID" }
+                [xml]$x = (Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 30 -UserAgent "Mozilla/5.0").Content
+                @($x.LookupValueSearch.LookupValues.LookupValue | ForEach-Object {
+                    [pscustomobject]@{ Name = $_.Name; Value = $_.Value }
+                })
+            }
+            # Pull the model out of the adapter name, e.g. "RTX 4070" / "GTX 1660".
+            if ($nvName -notmatch "(RTX|GTX|GT|MX)\s*0*([0-9]{3,4})") {
+                throw "Could not parse an NVIDIA model number from '$nvName'."
+            }
+            $nvPrefix = $Matches[1]                       # RTX / GTX / ...
+            $nvModel  = $Matches[2]                        # e.g. 4070
+            # Series token as NVIDIA names it: 4070->"40", 1660->"16", 970->"900", MX450->"400".
+            $nvGen    = if ($nvModel.Length -ge 4) { $nvModel.Substring(0,2) } else { $nvModel.Substring(0,1) + "00" }
+            Write-Log "    Parsed model: $nvPrefix $nvModel (series generation '$nvGen')."
+
+            # 1) Product Type -> GeForce
+            $ptype = Get-NvLookup -TypeID 1 | Where-Object { $_.Name -match "GeForce" } | Select-Object -First 1
+            if (-not $ptype) { throw "GeForce product type not found in NVIDIA lookup." }
+            # 2) Product Series (psid) — e.g. "GeForce RTX 40 Series"
+            # NVIDIA lists "(Notebooks)" series right before the desktop series of
+            # the same generation, so pick the variant that matches the adapter
+            # explicitly — otherwise desktop cards got the notebook driver.
+            $isLaptop = ($nvName -match "Laptop|Mobile|Max-Q|Notebook") -or $nvPrefix -eq "MX"   # MX parts are notebook-only
+            $seriesPattern = if ($nvPrefix -eq "MX") { "\bMX$($nvGen)\b.*Series" } else { "\b$($nvGen)M?\b.*Series" }
+            $series = Get-NvLookup -TypeID 2 -ParentID $ptype.Value |
+                Where-Object { $_.Name -match $seriesPattern } |
+                Where-Object { ($_.Name -match "Notebook") -eq $isLaptop } |
+                Select-Object -First 1
+            if (-not $series) { throw "No matching product series for '$nvPrefix $nvGen Series'." }
+            # 3) Product (pfid) — the specific card, matched by full model number
+            $product = Get-NvLookup -TypeID 3 -ParentID $series.Value |
+                Where-Object { $_.Name -match "\b$nvModel\b" } | Select-Object -First 1
+            if (-not $product) {
+                # Fall back to any product in the series so we still get a WHQL driver
+                $product = Get-NvLookup -TypeID 3 -ParentID $series.Value | Select-Object -First 1
+                if ($product) { Write-Log "    Exact model not listed; using series driver ($($product.Name))." "Yellow" }
+            }
+            if (-not $product) { throw "No product entry under series '$($series.Name)'." }
+            Write-Log "    NVIDIA IDs -> psid=$($series.Value) pfid=$($product.Value) ($($series.Name) / $($product.Name))."
+
+            # 4) Driver lookup. osID 135 = Windows 11 x64 (DCH). dch=1 = DCH driver.
+            $ajax = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php"
+            $q = "func=DriverManualLookup&psid=$($series.Value)&pfid=$($product.Value)&osID=135&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=1"
+            $drv = Invoke-RestMethod -Uri "$ajax`?$q" -UseBasicParsing -TimeoutSec 30
+            $info = $drv.IDS[0].downloadInfo
+            if (-not $info -or -not $info.DownloadURL) { throw "NVIDIA lookup returned no download URL." }
+            $info.DownloadURL = [uri]::UnescapeDataString($info.DownloadURL)
+            Write-Log "    Latest Game Ready Driver: v$($info.Version)"
+
+            # 5) Download + silent install. The full DCH installer .exe accepts
+            #    -s (silent) -clean (clean install) -noreboot directly.
+            $nvExe = Join-Path $env:TEMP "nvidia-$($info.Version)-driver.exe"
+            Write-Log "    Downloading $($info.DownloadURL) ..."
+            Set-BootStatus "Downloading NVIDIA Game Ready Driver v$($info.Version)..."
+            Get-File -Uri $info.DownloadURL -OutFile $nvExe -TimeoutSec 1800
+            Write-Log "    Installing NVIDIA driver silently (-s -clean -noreboot)..."
+            Set-BootStatus "Installing NVIDIA driver v$($info.Version)..."
+            $p = Start-Process -FilePath $nvExe -ArgumentList "-s","-noeula","-clean","-noreboot" -Wait -PassThru
+            Write-Log "    NVIDIA driver installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
+        } catch {
+            Write-Log "    [NVIDIA] Auto driver fetch failed (non-fatal): $_" "Yellow"
+            Write-Log "    Install the latest manually from https://www.nvidia.com/download/index.aspx" "Cyan"
+        }
+    }
+
+    # ── AMD — silent install via the installer's -INSTALL switch ──────────────
+    # AMD's consumer Adrenalin driver isn't in winget (only the wrong
+    # 'AMD Software: Cloud Edition' enterprise SKU is). The auto-detect tool has
+    # no unattended path, but the full/minimal SETUP package DOES: the Radeon
+    # Software Command Line Installation guide documents `-INSTALL`, which
+    # installs silently (no GUI, no output). So instead of just staging a GUI
+    # installer for the user to run (the old behaviour — which meant AMD boxes
+    # got NO driver, and therefore no HDMI/DisplayPort audio either), download
+    # the web setup and run it with -INSTALL. If that doesn't take, the same
+    # installer is left on the desktop as a manual fallback.
+    if ($script:HaveNetwork -and $vendors.ContainsKey("AMD")) {
+        Write-Log "  [AMD] $($vendors['AMD']) — downloading AMD Software: Adrenalin Edition and installing silently."
+        try {
+            $amdUrl = Get-AmdInstallerUrl
+            Write-Log "    AMD installer: $amdUrl"
+            $amdExe = Join-Path $env:TEMP "amd-adrenalin-web-setup.exe"
+            Set-BootStatus "Downloading AMD Software: Adrenalin Edition..."
+            Get-File -Uri $amdUrl -OutFile $amdExe -TimeoutSec 600 -Referer $script:AmdReferer
+
+            # -INSTALL = unattended install (the web setup fetches the full
+            # package first, so give it a generous cap and don't block forever).
+            Write-Log "    Installing AMD driver silently (-INSTALL) — the web setup downloads the full package first, this can take several minutes."
+            Set-BootStatus "Installing AMD graphics + chipset driver (this can take several minutes)..."
+            $p = Start-Process -FilePath $amdExe -ArgumentList "-INSTALL" -PassThru
+            if ($p.WaitForExit(1500000)) {   # up to 25 min
+                Write-Log "    AMD installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
+            } else {
+                Write-Log "    AMD silent install exceeded 25 min — killing it; the installer is left on the desktop to finish manually." "Yellow"
+                try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+            }
+
+            # Fallback safety net: drop the same installer on the Public Desktop
+            # so it can be run by hand if the silent install didn't land (e.g. a
+            # card that needs a reboot mid-install).
+            try {
+                $amdDesktop = Join-Path (Join-Path $env:PUBLIC "Desktop") "Install AMD Graphics Driver.exe"
+                Copy-Item -Path $amdExe -Destination $amdDesktop -Force -ErrorAction SilentlyContinue
+                Write-Log "    Left a copy on the desktop ('Install AMD Graphics Driver.exe') in case a manual run is needed." "Cyan"
+            } catch {}
+        } catch {
+            Write-Log "    [AMD] Auto driver install failed (non-fatal): $_" "Yellow"
+            Write-Log "    Get the latest Adrenalin driver from https://www.amd.com/en/support" "Cyan"
+        }
+    }
+
+    # ── Intel — official Driver & Support Assistant (winget) ───────────────────
+    # Intel's supported route for graphics driver updates is the Driver &
+    # Support Assistant, which IS in winget. It installs headless, then updates
+    # the Intel GPU driver from its own service. Best-effort / non-fatal.
+    if ($script:HaveNetwork -and $vendors.ContainsKey("Intel")) {
+        Write-Log "  [Intel] $($vendors['Intel']) — installing Intel Driver & Support Assistant (it scans for GPU driver updates on launch)."
+        if (-not (Install-WingetApp -Id "Intel.IntelDriverAndSupportAssistant" -Name "Intel Driver & Support Assistant")) {
+            Write-Log "    If that didn't take, get Intel drivers from https://www.intel.com/content/www/us/en/download-center/home.html" "Cyan"
+        }
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3e-2. AMD CHIPSET DRIVER — keyed off the CPU, not the GPU
+# ═══════════════════════════════════════════════════════════════════════════
+# BUG FIXED: the AMD branch above only runs when an AMD GPU is DETECTED, so an
+# AMD-CPU box paired with an NVIDIA or Intel discrete GPU previously got NO
+# chipset driver at all (SMBus, PSP/fTPM, USB4/PCIe controller mappings) —
+# those don't reliably come from winget or the Windows Update driver catalog
+# either. AMD's own Software/Adrenalin installer bundles the chipset driver and
+# installs it as part of a normal silent run with no extra flag needed, so
+# re-use that same installer here, gated on CPU vendor (Win32_Processor)
+# instead of GPU vendor. Skips itself if the GPU branch above already ran it
+# for an AMD GPU, so it never installs twice.
+Write-Log "=== AMD chipset driver (CPU-vendor keyed) ==="
+try {
+    $isAmdCpu = [bool](Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue |
+        Where-Object { $_.Manufacturer -match "AMD" })
+    $amdGpuAlreadyHandled = $false
+    if ($vendors) { $amdGpuAlreadyHandled = $vendors.ContainsKey("AMD") }
+
+    if (-not $isAmdCpu) {
+        Write-Log "  Not an AMD CPU — skipping."
+    } elseif ($amdGpuAlreadyHandled) {
+        Write-Log "  AMD GPU already triggered the AMD Software installer above (chipset installs as part of that run) — skipping a second install."
+    } elseif (-not $script:HaveNetwork) {
+        Write-Log "  No network — skipping AMD chipset driver install." "Yellow"
+    } else {
+        Write-Log "  AMD CPU detected with no AMD GPU — installing AMD Software (Adrenalin) anyway to get the bundled chipset driver."
+        $amdUrl = Get-AmdInstallerUrl
+        $amdExe = Join-Path $env:TEMP "amd-chipset-web-setup.exe"
+        Set-BootStatus "Downloading AMD chipset driver..."
+        Get-File -Uri $amdUrl -OutFile $amdExe -TimeoutSec 600 -Referer $script:AmdReferer
+        Set-BootStatus "Installing AMD chipset driver..."
+        $p = Start-Process -FilePath $amdExe -ArgumentList "-INSTALL" -PassThru
+        if ($p.WaitForExit(1500000)) {   # up to 25 min
+            Write-Log "    AMD chipset installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
+        } else {
+            Write-Log "    AMD chipset silent install exceeded 25 min — killing it." "Yellow"
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+} catch {
+    Write-Log "  AMD chipset driver step failed (non-fatal): $_" "Yellow"
+    Write-Log "  Get AMD chipset drivers from https://www.amd.com/en/support" "Cyan"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3e-3. INTEL CHIPSET/PLATFORM DRIVERS — keyed off the CPU, not the GPU
+# ═══════════════════════════════════════════════════════════════════════════
+# Same bug class as the AMD chipset fix above, mirrored for Intel: the Intel
+# branch in the GPU-driver step only runs when an INTEL GPU IS DETECTED — so
+# an Intel-CPU box with an NVIDIA or AMD discrete GPU (a very common gaming
+# combo: Intel CPU + NVIDIA dGPU) never got Intel Driver & Support Assistant
+# at all. IDSA isn't GPU-only — once installed on an Intel-CPU system it also
+# scans for Intel chipset, Wi-Fi and Bluetooth driver updates, so skipping it
+# whenever the discrete GPU isn't Intel silently drops all of that too. Gate
+# it on CPU vendor (Win32_Processor) instead, same pattern as AMD. Skips
+# itself if the GPU branch above already installed it for an Intel GPU.
+Write-Log "=== Intel chipset/platform drivers (CPU-vendor keyed) ==="
+try {
+    $isIntelCpu = [bool](Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue |
+        Where-Object { $_.Manufacturer -match "Intel" })
+    $intelGpuAlreadyHandled = $false
+    if ($vendors) { $intelGpuAlreadyHandled = $vendors.ContainsKey("Intel") }
+
+    if (-not $isIntelCpu) {
+        Write-Log "  Not an Intel CPU — skipping."
+    } elseif ($intelGpuAlreadyHandled) {
+        Write-Log "  Intel GPU already installed Intel Driver & Support Assistant above — skipping a second install."
+    } elseif (-not $script:HaveNetwork) {
+        Write-Log "  No network — skipping Intel Driver & Support Assistant install." "Yellow"
+    } else {
+        Write-Log "  Intel CPU detected with no Intel GPU — installing Intel Driver & Support Assistant anyway for chipset/Wi-Fi/Bluetooth driver coverage."
+        if (-not (Install-WingetApp -Id "Intel.IntelDriverAndSupportAssistant" -Name "Intel Driver & Support Assistant")) {
+            Write-Log "    If that didn't take, get Intel chipset drivers from https://www.intel.com/content/www/us/en/download-center/home.html" "Cyan"
+        }
+    }
+} catch {
+    Write-Log "  Intel chipset/platform driver step failed (non-fatal): $_" "Yellow"
+}
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 3c-3. DISPLAY RESOLUTION — 4K if the connected display supports it, else
@@ -642,467 +1167,6 @@ $DesktopPath = "HKCU:\Control Panel\Desktop"
 New-ItemProperty -Path $DesktopPath -Name "LogPixels" -Value 144 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $DesktopPath -Name "Win8DpiScaling" -Value 1 -PropertyType DWord -Force | Out-Null
 Write-Log "  Set display scaling to 150% (144 DPI) — takes effect at next login."
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3d. FOOTPRINT REDUCTION — non-gaming Automatic services
-# ═══════════════════════════════════════════════════════════════════════════
-# Measured via a live process/service audit on the test VM (2026-07-25):
-# ~97 processes / 2.28GB just for the OS + a not-yet-fully-loaded Steam.
-# These are Automatic-start services with no gaming relevance, confirmed
-# present in that audit's running-services list. Explicitly NOT touched:
-# webthreatdefusersvc (Defender SmartScreen — this project's Defender
-# safety net covers it) and WpnService/WpnUserService (Defender alert
-# toasts may depend on push notifications).
-Write-Log "=== Footprint reduction: non-gaming services ==="
-# Second batch (added with the telemetry-free pass) — all confirmed
-# gaming-irrelevant and safe to disable on a single-purpose console box.
-# CDPUserSvc and other per-user (per-session) services carry a random
-# _xxxxx suffix, so match those by prefix rather than exact name.
-$FootprintServices = @(
-    "TrkWks"        # Distributed Link Tracking
-    "SysMain"       # Superfetch — little gain on an SSD gaming box
-    "Spooler"       # Print Spooler — no printer use case
-    "CDPSvc"        # Connected Devices Platform (Phone Link)
-    "MapsBroker"    # Downloaded Maps Manager
-    "lfsvc"         # Geolocation
-    "RetailDemo"    # Retail demo mode
-    "WalletService" # Microsoft Wallet
-    "Fax"           # Fax
-    "PhoneSvc"      # Phone / telephony state
-    "WbioSrvc"      # Windows Biometric (no fingerprint/face on this box)
-    "SEMgrSvc"      # Payments & NFC/SE Manager
-    "SCardSvr"      # Smart Card
-    "ScDeviceEnum"  # Smart Card Device Enumeration
-    "SmsRouter"     # Windows SMS Router
-    "PcaSvc"        # Program Compatibility Assistant (also telemetry-adjacent)
-    "RemoteRegistry"
-)
-foreach ($svc in $FootprintServices) {
-    Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
-    Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
-}
-# Per-user template services (disable the template so new sessions don't spawn them)
-foreach ($tmpl in @("CDPUserSvc", "MessagingService", "PimIndexMaintenanceSvc", "UserDataSvc", "UnistoreSvc")) {
-    Get-Service -Name "$tmpl*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
-        Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
-    }
-}
-Write-Log "  Disabled non-gaming services (link tracking, Superfetch, Spooler, Connected Devices, Maps, Geolocation, RetailDemo, Wallet, Fax, Telephony, Biometric, NFC/SmartCard, SMS, PCA, RemoteRegistry + per-user Messaging/Contacts/UserData template services)."
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3d-net. CONNECTIVITY & WINGET READINESS — gate before anything downloads
-# ═══════════════════════════════════════════════════════════════════════════
-# Everything below (drivers, Steam, browser, apps) needs the network up AND
-# winget resolvable. Neither is guaranteed this early in first boot, so wait
-# for them explicitly here — this is what makes the installs below actually run
-# instead of silently no-op'ing (the "nothing installed" bug).
-Write-Log "=== Waiting for network ==="
-$script:HaveNetwork = Wait-ForNetwork -TimeoutSec 300
-if ($script:HaveNetwork) {
-    Write-Log "  Network is up."
-} else {
-    Write-Log "  No internet after 5 min — downloads/installs will be SKIPPED. Connect to a network (OOBE should have shown the Wi-Fi/network page; a wired LAN cable also works) and re-run C:\Windows\Setup\Scripts\first-boot-tweaks.ps1 to finish app setup." "Red"
-}
-Write-Log "=== Resolving winget ==="
-$script:WingetExe = Resolve-WingetExe -TimeoutSec 240
-if ($script:WingetExe) {
-    Write-Log "  winget resolved at: $script:WingetExe"
-} else {
-    Write-Log "  winget could not be resolved at first boot — winget-only apps (Chrome, Git, Claude Code, opencode) will be skipped; Steam/Helium fall back to their direct installers." "Yellow"
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3d-2. .NET DESKTOP RUNTIME — prerequisite for modern WinUI/WPF apps
-# ═══════════════════════════════════════════════════════════════════════════
-# Several current and future app installs on this image are built on WinUI 3
-# or WPF and need the .NET Desktop Runtime — it is NOT part of Windows and NOT
-# bundled by most app installers, so without it those apps fail to launch with
-# a "You must install or update .NET to run this application" dialog. winget
-# doesn't reliably carry every current .NET channel, so this fetches
-# Microsoft's official evergreen redirector link for the latest 10.0.x Windows
-# x64 build — aka.ms/dotnet/<channel>/... always resolves to the newest release
-# in that channel, so this never goes stale the way a pinned version URL would
-# — and installs it silently. Non-fatal: a failure here doesn't block first boot.
-Write-Log "=== .NET Desktop Runtime ==="
-if ($script:HaveNetwork) {
-    try {
-        $dotnetExe = Join-Path $env:TEMP "windowsdesktop-runtime-win-x64.exe"
-        Set-BootStatus "Downloading .NET Desktop Runtime..."
-        Get-File -Uri "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe" -OutFile $dotnetExe -TimeoutSec 300
-        Set-BootStatus "Installing .NET Desktop Runtime..."
-        $p = Start-Process -FilePath $dotnetExe -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
-        Write-Log "  .NET Desktop Runtime installer exit code: $($p.ExitCode) (0 or 3010 = success)." $(if ($p.ExitCode -in 0, 3010) { "Green" } else { "Yellow" })
-    } catch {
-        Write-Log "  .NET Desktop Runtime install failed (non-fatal): $_" "Yellow"
-        Write-Log "  Install manually later from https://dotnet.microsoft.com/download/dotnet/10.0" "Cyan"
-    }
-} else {
-    Write-Log "  No network — skipping .NET Desktop Runtime install." "Yellow"
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3e. LATEST GPU DRIVERS — fetch straight from the vendor (WU is disabled here)
-# ═══════════════════════════════════════════════════════════════════════════
-# Because Windows Update is turned OFF above, Windows won't pull GPU drivers
-# from its online driver catalog the way a normal install does — so on a
-# gaming box, the one driver that actually matters has to be fetched here.
-# GPU vendors ONLY by design (no chipset/NIC/audio); detected live via
-# Win32_VideoController. Every branch is best-effort / NON-FATAL: any failure
-# logs a manual download link and first boot keeps going.
-Write-Log "=== Latest GPU drivers ==="
-$gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -and $_.PNPDeviceID -like "PCI\*" })
-if (-not $gpus) {
-    Write-Log "  No PCI display adapter detected (VM / basic display adapter?) — skipping GPU driver fetch." "Yellow"
-} else {
-    # Map each detected adapter to a vendor bucket (a box can have an iGPU +
-    # dGPU, so more than one may fire).
-    $vendors = @{}
-    foreach ($g in $gpus) {
-        $hay = "$($g.Name) $($g.AdapterCompatibility)"
-        if     ($hay -match "NVIDIA")                       { $vendors["NVIDIA"] = $g.Name }
-        elseif ($hay -match "AMD|Advanced Micro|Radeon")    { $vendors["AMD"]    = $g.Name }
-        elseif ($hay -match "Intel")                        { $vendors["Intel"]  = $g.Name }
-    }
-    if (-not $vendors.Count) {
-        Write-Log "  Display adapter(s) found but vendor unrecognized: $($gpus.Name -join ', '). Skipping." "Yellow"
-    } else {
-        Write-Log "  Detected GPU vendor(s): $($vendors.Keys -join ', ')"
-    }
-
-    # ── NVIDIA — latest Game Ready Driver via NVIDIA's public lookup API ───────
-    # No NVIDIA GPU driver ships in winget, so resolve the newest Game Ready
-    # Driver straight from NVIDIA's public driver-lookup API (the same endpoints
-    # the open-source TinyNvidiaUpdateChecker uses). The product-series / product
-    # IDs are DISCOVERED from the detected adapter name at runtime — only the OS
-    # id and the API URLs are constants — so a brand-new card generation needs no
-    # code change. Fragile by nature (it's an undocumented public API): if NVIDIA
-    # changes it, the whole block just logs the manual link and moves on.
-    if ($script:HaveNetwork -and $vendors.ContainsKey("NVIDIA")) {
-        $nvName = $vendors["NVIDIA"]
-        Write-Log "  [NVIDIA] $nvName — resolving latest Game Ready Driver..."
-        try {
-            $lookupBase = "https://www.nvidia.com/Download/API/lookupValueSearch/"
-            function Get-NvLookup {
-                param([int]$TypeID, [string]$ParentID)
-                $uri = "$lookupBase`?TypeID=$TypeID"
-                if ($ParentID) { $uri += "&ParentID=$ParentID" }
-                (Invoke-RestMethod -Uri $uri -UseBasicParsing -TimeoutSec 30).LookupValueSearch.LookupValues
-            }
-            # Pull the model out of the adapter name, e.g. "RTX 4070" / "GTX 1660".
-            if ($nvName -notmatch "(RTX|GTX|GT|MX)\s*0*([0-9]{3,4})") {
-                throw "Could not parse an NVIDIA model number from '$nvName'."
-            }
-            $nvPrefix = $Matches[1]                       # RTX / GTX / ...
-            $nvModel  = $Matches[2]                        # e.g. 4070
-            $nvGen    = if ($nvModel.Length -ge 4) { $nvModel.Substring(0,2) } else { $nvModel.Substring(0,1) }  # 4070->40, 970->9
-            Write-Log "    Parsed model: $nvPrefix $nvModel (series generation '$nvGen')."
-
-            # 1) Product Type -> GeForce
-            $ptype = Get-NvLookup -TypeID 1 | Where-Object { $_.Name -match "GeForce" } | Select-Object -First 1
-            if (-not $ptype) { throw "GeForce product type not found in NVIDIA lookup." }
-            # 2) Product Series (psid) — e.g. "GeForce RTX 40 Series"
-            $series = Get-NvLookup -TypeID 2 -ParentID $ptype.Value |
-                Where-Object { $_.Name -match [regex]::Escape($nvPrefix) -and $_.Name -match "\b$nvGen\b.*Series" } |
-                Select-Object -First 1
-            if (-not $series) { throw "No matching product series for '$nvPrefix $nvGen Series'." }
-            # 3) Product (pfid) — the specific card, matched by full model number
-            $product = Get-NvLookup -TypeID 3 -ParentID $series.Value |
-                Where-Object { $_.Name -match "\b$nvModel\b" } | Select-Object -First 1
-            if (-not $product) {
-                # Fall back to any product in the series so we still get a WHQL driver
-                $product = Get-NvLookup -TypeID 3 -ParentID $series.Value | Select-Object -First 1
-                if ($product) { Write-Log "    Exact model not listed; using series driver ($($product.Name))." "Yellow" }
-            }
-            if (-not $product) { throw "No product entry under series '$($series.Name)'." }
-            Write-Log "    NVIDIA IDs -> psid=$($series.Value) pfid=$($product.Value) ($($series.Name) / $($product.Name))."
-
-            # 4) Driver lookup. osID 135 = Windows 11 x64 (DCH). dch=1 = DCH driver.
-            $ajax = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php"
-            $q = "func=DriverManualLookup&psid=$($series.Value)&pfid=$($product.Value)&osID=135&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=1"
-            $drv = Invoke-RestMethod -Uri "$ajax`?$q" -UseBasicParsing -TimeoutSec 30
-            $info = $drv.IDS[0].downloadInfo
-            if (-not $info -or -not $info.DownloadURL) { throw "NVIDIA lookup returned no download URL." }
-            Write-Log "    Latest Game Ready Driver: v$($info.Version)"
-
-            # 5) Download + silent install. The full DCH installer .exe accepts
-            #    -s (silent) -clean (clean install) -noreboot directly.
-            $nvExe = Join-Path $env:TEMP "nvidia-$($info.Version)-driver.exe"
-            Write-Log "    Downloading $($info.DownloadURL) ..."
-            Set-BootStatus "Downloading NVIDIA Game Ready Driver v$($info.Version)..."
-            Get-File -Uri $info.DownloadURL -OutFile $nvExe -TimeoutSec 1800
-            Write-Log "    Installing NVIDIA driver silently (-s -clean -noreboot)..."
-            Set-BootStatus "Installing NVIDIA driver v$($info.Version)..."
-            $p = Start-Process -FilePath $nvExe -ArgumentList "-s","-clean","-noreboot" -Wait -PassThru
-            Write-Log "    NVIDIA driver installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
-        } catch {
-            Write-Log "    [NVIDIA] Auto driver fetch failed (non-fatal): $_" "Yellow"
-            Write-Log "    Install the latest manually from https://www.nvidia.com/download/index.aspx" "Cyan"
-        }
-    }
-
-    # ── AMD — silent install via the installer's -INSTALL switch ──────────────
-    # AMD's consumer Adrenalin driver isn't in winget (only the wrong
-    # 'AMD Software: Cloud Edition' enterprise SKU is). The auto-detect tool has
-    # no unattended path, but the full/minimal SETUP package DOES: the Radeon
-    # Software Command Line Installation guide documents `-INSTALL`, which
-    # installs silently (no GUI, no output). So instead of just staging a GUI
-    # installer for the user to run (the old behaviour — which meant AMD boxes
-    # got NO driver, and therefore no HDMI/DisplayPort audio either), download
-    # the web setup and run it with -INSTALL. If that doesn't take, the same
-    # installer is left on the desktop as a manual fallback.
-    if ($script:HaveNetwork -and $vendors.ContainsKey("AMD")) {
-        Write-Log "  [AMD] $($vendors['AMD']) — downloading AMD Software: Adrenalin Edition and installing silently."
-        try {
-            # NOTE: AMD has no stable version-less installer URL, so this is a
-            # pinned Adrenalin web-setup link and WILL age out over time. That's
-            # intentionally harmless: if it 404s, the catch below just logs the
-            # amd.com/support link instead. Bump the version when refreshing
-            # (latest known good as of 2026-07: 26.7.1).
-            $amdUrl = "https://drivers.amd.com/drivers/installer/26.7/whql/amd-software-adrenalin-edition-26.7.1-minimalsetup-260724_web.exe"
-            $amdExe = Join-Path $env:TEMP "amd-adrenalin-web-setup.exe"
-            Set-BootStatus "Downloading AMD Software: Adrenalin Edition..."
-            Get-File -Uri $amdUrl -OutFile $amdExe -TimeoutSec 600
-
-            # -INSTALL = unattended install (the web setup fetches the full
-            # package first, so give it a generous cap and don't block forever).
-            Write-Log "    Installing AMD driver silently (-INSTALL) — the web setup downloads the full package first, this can take several minutes."
-            Set-BootStatus "Installing AMD graphics + chipset driver (this can take several minutes)..."
-            $p = Start-Process -FilePath $amdExe -ArgumentList "-INSTALL" -PassThru
-            if ($p.WaitForExit(1500000)) {   # up to 25 min
-                Write-Log "    AMD installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
-            } else {
-                Write-Log "    AMD silent install exceeded 25 min — killing it; the installer is left on the desktop to finish manually." "Yellow"
-                try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-            }
-
-            # Fallback safety net: drop the same installer on the Public Desktop
-            # so it can be run by hand if the silent install didn't land (e.g. a
-            # card that needs a reboot mid-install).
-            try {
-                $amdDesktop = Join-Path (Join-Path $env:PUBLIC "Desktop") "Install AMD Graphics Driver.exe"
-                Copy-Item -Path $amdExe -Destination $amdDesktop -Force -ErrorAction SilentlyContinue
-                Write-Log "    Left a copy on the desktop ('Install AMD Graphics Driver.exe') in case a manual run is needed." "Cyan"
-            } catch {}
-        } catch {
-            Write-Log "    [AMD] Auto driver install failed (non-fatal): $_" "Yellow"
-            Write-Log "    Get the latest Adrenalin driver from https://www.amd.com/en/support" "Cyan"
-        }
-    }
-
-    # ── Intel — official Driver & Support Assistant (winget) ───────────────────
-    # Intel's supported route for graphics driver updates is the Driver &
-    # Support Assistant, which IS in winget. It installs headless, then updates
-    # the Intel GPU driver from its own service. Best-effort / non-fatal.
-    if ($script:HaveNetwork -and $vendors.ContainsKey("Intel")) {
-        Write-Log "  [Intel] $($vendors['Intel']) — installing Intel Driver & Support Assistant (it scans for GPU driver updates on launch)."
-        if (-not (Install-WingetApp -Id "Intel.IntelDriverAndSupportAssistant" -Name "Intel Driver & Support Assistant")) {
-            Write-Log "    If that didn't take, get Intel drivers from https://www.intel.com/content/www/us/en/download-center/home.html" "Cyan"
-        }
-    }
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3e-2. AMD CHIPSET DRIVER — keyed off the CPU, not the GPU
-# ═══════════════════════════════════════════════════════════════════════════
-# BUG FIXED: the AMD branch above only runs when an AMD GPU is DETECTED, so an
-# AMD-CPU box paired with an NVIDIA or Intel discrete GPU previously got NO
-# chipset driver at all (SMBus, PSP/fTPM, USB4/PCIe controller mappings) —
-# those don't reliably come from winget or the Windows Update driver catalog
-# either. AMD's own Software/Adrenalin installer bundles the chipset driver and
-# installs it as part of a normal silent run with no extra flag needed, so
-# re-use that same installer here, gated on CPU vendor (Win32_Processor)
-# instead of GPU vendor. Skips itself if the GPU branch above already ran it
-# for an AMD GPU, so it never installs twice.
-Write-Log "=== AMD chipset driver (CPU-vendor keyed) ==="
-try {
-    $isAmdCpu = [bool](Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue |
-        Where-Object { $_.Manufacturer -match "AMD" })
-    $amdGpuAlreadyHandled = $false
-    if ($vendors) { $amdGpuAlreadyHandled = $vendors.ContainsKey("AMD") }
-
-    if (-not $isAmdCpu) {
-        Write-Log "  Not an AMD CPU — skipping."
-    } elseif ($amdGpuAlreadyHandled) {
-        Write-Log "  AMD GPU already triggered the AMD Software installer above (chipset installs as part of that run) — skipping a second install."
-    } elseif (-not $script:HaveNetwork) {
-        Write-Log "  No network — skipping AMD chipset driver install." "Yellow"
-    } else {
-        Write-Log "  AMD CPU detected with no AMD GPU — installing AMD Software (Adrenalin) anyway to get the bundled chipset driver."
-        # Same pinned web-setup link as the GPU branch above — see that block's
-        # note about this URL aging out over time (latest known good 2026-07).
-        $amdUrl = "https://drivers.amd.com/drivers/installer/26.7/whql/amd-software-adrenalin-edition-26.7.1-minimalsetup-260724_web.exe"
-        $amdExe = Join-Path $env:TEMP "amd-chipset-web-setup.exe"
-        Set-BootStatus "Downloading AMD chipset driver..."
-        Get-File -Uri $amdUrl -OutFile $amdExe -TimeoutSec 600
-        Set-BootStatus "Installing AMD chipset driver..."
-        $p = Start-Process -FilePath $amdExe -ArgumentList "-INSTALL" -PassThru
-        if ($p.WaitForExit(1500000)) {   # up to 25 min
-            Write-Log "    AMD chipset installer exit code: $($p.ExitCode) (a reboot may be needed to fully apply)."
-        } else {
-            Write-Log "    AMD chipset silent install exceeded 25 min — killing it." "Yellow"
-            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-        }
-    }
-} catch {
-    Write-Log "  AMD chipset driver step failed (non-fatal): $_" "Yellow"
-    Write-Log "  Get AMD chipset drivers from https://www.amd.com/en/support" "Cyan"
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3e-3. INTEL CHIPSET/PLATFORM DRIVERS — keyed off the CPU, not the GPU
-# ═══════════════════════════════════════════════════════════════════════════
-# Same bug class as the AMD chipset fix above, mirrored for Intel: the Intel
-# branch in the GPU-driver step only runs when an INTEL GPU IS DETECTED — so
-# an Intel-CPU box with an NVIDIA or AMD discrete GPU (a very common gaming
-# combo: Intel CPU + NVIDIA dGPU) never got Intel Driver & Support Assistant
-# at all. IDSA isn't GPU-only — once installed on an Intel-CPU system it also
-# scans for Intel chipset, Wi-Fi and Bluetooth driver updates, so skipping it
-# whenever the discrete GPU isn't Intel silently drops all of that too. Gate
-# it on CPU vendor (Win32_Processor) instead, same pattern as AMD. Skips
-# itself if the GPU branch above already installed it for an Intel GPU.
-Write-Log "=== Intel chipset/platform drivers (CPU-vendor keyed) ==="
-try {
-    $isIntelCpu = [bool](Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue |
-        Where-Object { $_.Manufacturer -match "Intel" })
-    $intelGpuAlreadyHandled = $false
-    if ($vendors) { $intelGpuAlreadyHandled = $vendors.ContainsKey("Intel") }
-
-    if (-not $isIntelCpu) {
-        Write-Log "  Not an Intel CPU — skipping."
-    } elseif ($intelGpuAlreadyHandled) {
-        Write-Log "  Intel GPU already installed Intel Driver & Support Assistant above — skipping a second install."
-    } elseif (-not $script:HaveNetwork) {
-        Write-Log "  No network — skipping Intel Driver & Support Assistant install." "Yellow"
-    } else {
-        Write-Log "  Intel CPU detected with no Intel GPU — installing Intel Driver & Support Assistant anyway for chipset/Wi-Fi/Bluetooth driver coverage."
-        if (-not (Install-WingetApp -Id "Intel.IntelDriverAndSupportAssistant" -Name "Intel Driver & Support Assistant")) {
-            Write-Log "    If that didn't take, get Intel chipset drivers from https://www.intel.com/content/www/us/en/download-center/home.html" "Cyan"
-        }
-    }
-} catch {
-    Write-Log "  Intel chipset/platform driver step failed (non-fatal): $_" "Yellow"
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3f. DRIVER UPDATES — non-GPU drivers now + a weekly check (WU-off-safe)
-# ═══════════════════════════════════════════════════════════════════════════
-# The GPU step above only handles the graphics driver. Everything else the
-# machine needs — chipset, NIC, Bluetooth, storage, the motherboard audio
-# codec — normally arrives through Windows Update, which section 3 turned off.
-# Update-Drivers.ps1 restores JUST the driver path (it drives the Windows
-# Update Agent COM API filtered to Type='Driver', so it never pulls a feature
-# or quality OS update) and briefly starts wuauserv only for the query, then
-# puts it back to Disabled. Two things happen here:
-#   1. Run it once now (-Auto) to install any drivers the image is missing.
-#   2. Register a WEEKLY task that scans and, if drivers are offered, pops a
-#      window letting the user choose to install (-Notify). Nothing installs
-#      automatically after first boot; the user always gets the choice.
-Write-Log "=== Driver updates (WU driver catalog, WU otherwise off) ==="
-try {
-    $DriverDir    = Join-Path $env:ProgramData "DriverUpdate"
-    New-Item -ItemType Directory -Path $DriverDir -Force | Out-Null
-    $SrcUpdater   = "C:\Windows\Setup\Scripts\Update-Drivers.ps1"
-    $DriverScript = Join-Path $DriverDir "Update-Drivers.ps1"
-    if (Test-Path $SrcUpdater) {
-        Copy-Item -Path $SrcUpdater -Destination $DriverScript -Force
-        Write-Log "  Staged Update-Drivers.ps1 to $DriverScript."
-
-        # 1. One-off unattended pass now to catch the non-GPU drivers. Only
-        #    worth attempting if the network came up earlier; otherwise the
-        #    weekly task will get to it. Non-fatal either way.
-        if ($script:HaveNetwork) {
-            Write-Log "  Running a one-off driver install pass (-Auto)..."
-            Set-BootStatus "Checking Windows Update for chipset/NIC/audio driver updates..."
-            $p = Start-Process -FilePath "powershell.exe" `
-                -ArgumentList @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$DriverScript`"", "-Auto") `
-                -Wait -PassThru -WindowStyle Hidden
-            Write-Log "    Driver install pass exit code: $($p.ExitCode) (see $DriverDir\driver-update.log for detail)."
-        } else {
-            Write-Log "  No network — skipping the one-off driver pass; the weekly task will handle it." "Yellow"
-        }
-
-        # 2. Weekly check. Hardware should stay current with no fuss, so the
-        #    weekly task runs -Auto: it silently installs any offered drivers
-        #    straight away (Highest so the COM installer, which needs admin, can
-        #    run). Hidden window; nothing to click.
-        $taskUser = "$env:USERDOMAIN\$env:USERNAME"
-        try {
-            $drvAction    = New-ScheduledTaskAction -Execute "powershell.exe" `
-                -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$DriverScript`" -Auto"
-            # RandomDelay (a TRIGGER property) spreads the run off a hard 1PM spike.
-            $drvTrigger   = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 1:00PM -RandomDelay ([TimeSpan]::FromMinutes(30))
-            $drvPrincipal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
-            # StartWhenAvailable makes a powered-off box catch up its missed run
-            # the next time it's on.
-            $drvSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(2))
-            Register-ScheduledTask -TaskName "MinimalGaming-DriverCheck" -Action $drvAction -Trigger $drvTrigger `
-                -Principal $drvPrincipal -Settings $drvSettings -Force -ErrorAction Stop | Out-Null
-            Write-Log "  Registered weekly task 'MinimalGaming-DriverCheck' (Sundays ~1PM) to auto-install any offered driver updates."
-        } catch {
-            Write-Log "  Could not register the weekly driver-check task (non-fatal): $_" "Yellow"
-        }
-    } else {
-        Write-Log "  Update-Drivers.ps1 not found in Setup\Scripts — skipping driver-update setup." "Yellow"
-    }
-} catch {
-    Write-Log "  Driver-update setup failed (non-fatal): $_" "Yellow"
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 3f. WINDOWS (OS) UPDATES — detect + let the user choose (WU otherwise off)
-# ═══════════════════════════════════════════════════════════════════════════
-# Section 3 turned automatic Windows Update OFF. Update-Windows.ps1 restores an
-# EXPLICIT path for OS updates using the WU COM API filtered to Type='Software',
-# and SPLITS what it finds: SECURITY updates (MSRC severity, the Security-Updates
-# and Defender Definition-Updates categories — i.e. the monthly cumulative
-# security update and Defender defs) install automatically, straight away. Any
-# OTHER OS update (feature/version upgrades, non-security quality, .NET) is
-# offered to the user via a window: 1. Install now, 2. Delay 1 week, 3. Delay 2
-# weeks, 4. Delay 4 weeks, 5. Delay 1 year. A delay writes a snooze file the task
-# honours for those prompts only — security keeps installing weekly regardless.
-# The weekly task runs silently (-Notify) and only pops the window when a
-# non-security update is actually waiting and no delay is active.
-Write-Log "=== Windows (OS) updates (user-driven, WU otherwise off) ==="
-try {
-    $WuDir       = Join-Path $env:ProgramData "WindowsUpdateCheck"
-    New-Item -ItemType Directory -Path $WuDir -Force | Out-Null
-    $SrcWuUpdater = "C:\Windows\Setup\Scripts\Update-Windows.ps1"
-    $WuScript     = Join-Path $WuDir "Update-Windows.ps1"
-    if (Test-Path $SrcWuUpdater) {
-        Copy-Item -Path $SrcWuUpdater -Destination $WuScript -Force
-        Write-Log "  Staged Update-Windows.ps1 to $WuScript."
-
-        # Weekly check. Interactive + Highest so it can both run the COM
-        # installer (needs admin) AND show the choose/delay window on the
-        # desktop. -Notify stays silent unless OS updates are actually offered
-        # and no delay is currently active. Saturday, so it doesn't collide
-        # with the Sunday driver check.
-        $taskUser = "$env:USERDOMAIN\$env:USERNAME"
-        try {
-            $wuAction    = New-ScheduledTaskAction -Execute "powershell.exe" `
-                -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$WuScript`" -Notify"
-            # RandomDelay (a TRIGGER property) spreads the run off a hard 1PM spike.
-            $wuTrigger   = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At 1:00PM -RandomDelay ([TimeSpan]::FromMinutes(30))
-            $wuPrincipal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
-            # StartWhenAvailable makes a powered-off box catch up its missed run
-            # the next time it's on.
-            $wuSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(3))
-            Register-ScheduledTask -TaskName "MinimalGaming-WindowsUpdateCheck" -Action $wuAction -Trigger $wuTrigger `
-                -Principal $wuPrincipal -Settings $wuSettings -Force -ErrorAction Stop | Out-Null
-            Write-Log "  Registered weekly task 'MinimalGaming-WindowsUpdateCheck' (Saturdays ~1PM) to detect OS updates and offer Install / delay."
-        } catch {
-            Write-Log "  Could not register the weekly Windows-update-check task (non-fatal): $_" "Yellow"
-        }
-    } else {
-        Write-Log "  Update-Windows.ps1 not found in Setup\Scripts — skipping Windows-update setup." "Yellow"
-    }
-} catch {
-    Write-Log "  Windows-update setup failed (non-fatal): $_" "Yellow"
-}
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 4. SAFETY NET — confirm Windows Defender is untouched
@@ -1367,20 +1431,60 @@ if (Test-HeliumInstalled) {
 #    be left to this best-effort loop.)
 #   - Git for Windows          Git.Git           (REQUIRED by Claude Code — it
 #                                                  shells out to Git Bash)
-#   - Claude Code (AI CLI)     Anthropic.ClaudeCode
-#   - opencode (AI CLI)        SST.opencode
+#   - Claude Code (AI CLI)     Anthropic.ClaudeCode   (fallback: official claude.ai/install.ps1)
+#   - opencode (AI CLI)        Anomaly.OpenCode       (was "SST.opencode", which does not
+#                                                      exist in winget — opencode never installed)
+#   - T3 Code (agent GUI)      T3Tools.T3Code         (fallback: official GitHub release, NSIS /S)
 # File management is left to Explorer — no separate file-manager app is
 # installed, and no folder-open override is applied.
 Write-Log "=== Extra apps (winget) ==="
-if (-not $script:WingetExe) {
-    Write-Log "  winget could not be resolved — skipping the extra winget apps (Chrome, Git, Claude Code, opencode). Run them later once winget works: winget install --id <Id> -e" "Red"
-} elseif (-not $script:HaveNetwork) {
-    Write-Log "  No network — skipping the extra winget apps." "Red"
+if (-not $script:HaveNetwork) {
+    Write-Log "  No network — skipping the extra apps (Chrome, Git, Claude Code, opencode, T3 Code)." "Red"
 } else {
-    Install-WingetApp -Id "Google.Chrome"         -Name "Google Chrome"           | Out-Null
-    Install-WingetApp -Id "Git.Git"               -Name "Git for Windows (Claude Code prerequisite)" | Out-Null
-    Install-WingetApp -Id "Anthropic.ClaudeCode"  -Name "Claude Code"             | Out-Null
-    Install-WingetApp -Id "SST.opencode"          -Name "opencode"               | Out-Null
+    if ($script:WingetExe) {
+        Install-WingetApp -Id "Google.Chrome"         -Name "Google Chrome"           | Out-Null
+        Install-WingetApp -Id "Git.Git"               -Name "Git for Windows (Claude Code prerequisite)" | Out-Null
+        $claudeOk = Install-WingetApp -Id "Anthropic.ClaudeCode" -Name "Claude Code"
+        Install-WingetApp -Id "Anomaly.OpenCode"      -Name "opencode"                | Out-Null
+        $t3Ok     = Install-WingetApp -Id "T3Tools.T3Code"       -Name "T3 Code"
+    } else {
+        Write-Log "  winget unavailable — Chrome, Git and opencode are skipped (install later: winget install --id <Id> -e). Claude Code and T3 Code use their direct installers." "Yellow"
+        $claudeOk = $false; $t3Ok = $false
+    }
+
+    # Claude Code fallback: Anthropic's official native installer (per-user).
+    if (-not $claudeOk) {
+        Write-Log "  Claude Code: falling back to the official installer (claude.ai/install.ps1)..." "Yellow"
+        Set-BootStatus "Installing Claude Code..."
+        try {
+            $ccScript = Join-Path $env:TEMP "claude-install.ps1"
+            Get-File -Uri "https://claude.ai/install.ps1" -OutFile $ccScript -TimeoutSec 120
+            $p = Start-Process powershell.exe -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File","`"$ccScript`"") `
+                -Wait -PassThru -WindowStyle Hidden
+            Write-Log "    Claude Code installer exit code: $($p.ExitCode)."
+        } catch {
+            Write-Log "    Claude Code install failed (non-fatal): $_ — see https://docs.claude.com/en/docs/claude-code/setup" "Yellow"
+        }
+    }
+
+    # T3 Code fallback: latest x64 NSIS installer from the official GitHub releases.
+    if (-not $t3Ok) {
+        Write-Log "  T3 Code: falling back to the GitHub release installer..." "Yellow"
+        try {
+            $rel   = Invoke-RestMethod -Uri "https://api.github.com/repos/pingdotgg/t3code/releases/latest" `
+                -Headers @{ "User-Agent" = "win11-minimal-gaming" } -UseBasicParsing -TimeoutSec 60
+            $asset = $rel.assets | Where-Object { $_.name -match '^T3-Code-.*-x64\.exe$' } | Select-Object -First 1
+            if (-not $asset) { throw "No Windows x64 installer in the latest T3 Code release." }
+            $t3Exe = Join-Path $env:TEMP $asset.name
+            Set-BootStatus "Downloading T3 Code..."
+            Get-File -Uri $asset.browser_download_url -OutFile $t3Exe -TimeoutSec 600
+            Set-BootStatus "Installing T3 Code..."
+            $p = Start-Process -FilePath $t3Exe -ArgumentList "/S" -Wait -PassThru
+            Write-Log "    T3 Code installer exit code: $($p.ExitCode)."
+        } catch {
+            Write-Log "    T3 Code install failed (non-fatal): $_ — get it from https://github.com/pingdotgg/t3code/releases" "Yellow"
+        }
+    }
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1414,8 +1518,16 @@ try {
         Write-Log "  Helium ProgId = $heliumProgId"
         $sufZip = Join-Path $env:TEMP "SetUserFTA.zip"
         $sufDir = Join-Path $env:TEMP "SetUserFTA"
-        Invoke-WebRequest -Uri "https://kolbi.cz/SetUserFTA.zip" -OutFile $sufZip -UseBasicParsing
-        Unblock-File -Path $sufZip -ErrorAction SilentlyContinue
+        # SetUserFTA moved from kolbi.cz (now 404) to setuserfta.com. The free
+        # Personal Edition is licensed for personal, non-commercial use.
+        Get-File -Uri "https://setuserfta.com/SetUserFTA.zip" -OutFile $sufZip -TimeoutSec 120
+
+        # Windows 11's User Choice Protection Driver (UCPD) blocks third-party
+        # tools from setting the http/https defaults. Disable it (takes effect
+        # after the restart at the end of first boot) and re-apply the defaults
+        # once at the next logon via RunOnce, when UCPD is no longer loaded.
+        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD" -Name "Start" -Value 4 -Type DWord -ErrorAction SilentlyContinue
+        Disable-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue | Out-Null
         Expand-Archive -Path $sufZip -DestinationPath $sufDir -Force
         # Extracted files inherit the zip's Mark-of-the-Web on modern Windows —
         # unblock the .exe itself too, or SmartScreen can still catch it (see
@@ -1423,10 +1535,19 @@ try {
         $sufExe = Get-ChildItem -Path $sufDir -Filter "SetUserFTA.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($sufExe) {
             Unblock-File -Path $sufExe.FullName -ErrorAction SilentlyContinue
-            foreach ($assocKey in @("https", "http", ".html", ".htm")) {
-                & $sufExe.FullName $assocKey $heliumProgId | Out-Null
-            }
-            Write-Log "  Set Helium as default for https/http/.html/.htm via SetUserFTA."
+            $sufKeep = Join-Path $GameModeDir "SetUserFTA.exe"
+            Copy-Item -Path $sufExe.FullName -Destination $sufKeep -Force
+            $assocs = @("https", "http", ".html", ".htm")
+            foreach ($assocKey in $assocs) { & $sufKeep $assocKey $heliumProgId | Out-Null }
+            # Re-apply at next logon (after UCPD is off); RunOnce entries delete themselves.
+            $cmdFile = Join-Path $GameModeDir "Set-DefaultBrowser.cmd"
+            (@("@echo off") + ($assocs | ForEach-Object { "`"$sufKeep`" $_ $heliumProgId" })) |
+                Set-Content -Path $cmdFile -Encoding ASCII
+            New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Force -ErrorAction SilentlyContinue | Out-Null
+            Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "SetDefaultBrowser" `
+                -Value "cmd.exe /c `"$cmdFile`""
+            $script:DefaultBrowserPending = $true
+            Write-Log "  Set Helium as default for https/http/.html/.htm (re-applied once at next logon, after UCPD is disabled)."
         } else {
             Write-Log "  SetUserFTA.exe not found after extraction — default-browser step skipped." "Yellow"
         }
@@ -1453,6 +1574,76 @@ try {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 3f. WINDOWS (OS) UPDATES — detect + let the user choose (WU otherwise off)
+# ═══════════════════════════════════════════════════════════════════════════
+# Section 3 turned automatic Windows Update OFF. Update-Windows.ps1 restores an
+# EXPLICIT path for OS updates using the WU COM API filtered to Type='Software',
+# and SPLITS what it finds: SECURITY updates (MSRC severity, the Security-Updates
+# and Defender Definition-Updates categories — i.e. the monthly cumulative
+# security update and Defender defs) install automatically, straight away. Any
+# OTHER OS update (feature/version upgrades, non-security quality, .NET) is
+# offered to the user via a window: 1. Install now, 2. Delay 1 week, 3. Delay 2
+# weeks, 4. Delay 4 weeks, 5. Delay 1 year. A delay writes a snooze file the task
+# honours for those prompts only — security keeps installing weekly regardless.
+# The weekly task runs silently (-Notify) and only pops the window when a
+# non-security update is actually waiting and no delay is active.
+#
+# FIRST BOOT brings the machine fully up to date in one go (-Auto): the ISO
+# carries Microsoft's release-day build, so without this pass the installed
+# system sat months behind on cumulative/security/.NET updates until the first
+# weekly check. Preview ("optional") updates are excluded. Runs last among the
+# installs so a slow update never holds back Steam or the apps.
+Write-Log "=== Windows (OS) updates (user-driven, WU otherwise off) ==="
+try {
+    $WuDir       = Join-Path $env:ProgramData "WindowsUpdateCheck"
+    New-Item -ItemType Directory -Path $WuDir -Force | Out-Null
+    $SrcWuUpdater = "C:\Windows\Setup\Scripts\Update-Windows.ps1"
+    $WuScript     = Join-Path $WuDir "Update-Windows.ps1"
+    if (Test-Path $SrcWuUpdater) {
+        Copy-Item -Path $SrcWuUpdater -Destination $WuScript -Force
+        Write-Log "  Staged Update-Windows.ps1 to $WuScript."
+
+        if ($script:HaveNetwork) {
+            Write-Log "  Installing all current Windows updates now (-Auto, previews excluded)..."
+            Set-BootStatus "Updating Windows to the latest build (this can take 15-40 minutes)..."
+            $p = Start-Process -FilePath "powershell.exe" `
+                -ArgumentList @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$WuScript`"", "-Auto") `
+                -Wait -PassThru -WindowStyle Hidden
+            Write-Log "    Windows update pass exit code: $($p.ExitCode) (see $WuDir\windows-update.log for detail)."
+        } else {
+            Write-Log "  No network — skipping the first-boot Windows update pass; the weekly task will handle it." "Yellow"
+        }
+
+        # Weekly check. Interactive + Highest so it can both run the COM
+        # installer (needs admin) AND show the choose/delay window on the
+        # desktop. -Notify stays silent unless OS updates are actually offered
+        # and no delay is currently active. Saturday, so it doesn't collide
+        # with the Sunday driver check.
+        $taskUser = "$env:USERDOMAIN\$env:USERNAME"
+        try {
+            $wuAction    = New-ScheduledTaskAction -Execute "powershell.exe" `
+                -Argument "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$WuScript`" -Notify"
+            # RandomDelay (a TRIGGER property) spreads the run off a hard 1PM spike.
+            $wuTrigger   = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At 1:00PM -RandomDelay ([TimeSpan]::FromMinutes(30))
+            $wuPrincipal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
+            # StartWhenAvailable makes a powered-off box catch up its missed run
+            # the next time it's on.
+            $wuSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(3))
+            Register-ScheduledTask -TaskName "MinimalGaming-WindowsUpdateCheck" -Action $wuAction -Trigger $wuTrigger `
+                -Principal $wuPrincipal -Settings $wuSettings -Force -ErrorAction Stop | Out-Null
+            Write-Log "  Registered weekly task 'MinimalGaming-WindowsUpdateCheck' (Saturdays ~1PM) to detect OS updates and offer Install / delay."
+        } catch {
+            Write-Log "  Could not register the weekly Windows-update-check task (non-fatal): $_" "Yellow"
+        }
+    } else {
+        Write-Log "  Update-Windows.ps1 not found in Setup\Scripts — skipping Windows-update setup." "Yellow"
+    }
+} catch {
+    Write-Log "  Windows-update setup failed (non-fatal): $_" "Yellow"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
 # 6. WINDOWS AUTOLOGON — blank-password local account only, see header
 # ═══════════════════════════════════════════════════════════════════════════
 # Only works safely because the account has a BLANK password (Windows
@@ -1466,6 +1657,11 @@ $currentUser = "$env:USERNAME"
 Set-ItemProperty -Path $WinlogonPath -Name "AutoAdminLogon" -Value "1"
 Set-ItemProperty -Path $WinlogonPath -Name "DefaultUserName" -Value $currentUser
 Set-ItemProperty -Path $WinlogonPath -Name "DefaultDomainName" -Value "$env:COMPUTERNAME"
+# Windows resets AutoAdminLogon to 0 at boot if DefaultPassword is ABSENT —
+# even for a blank-password account (KB324737) — so write it as an empty string.
+Set-ItemProperty -Path $WinlogonPath -Name "DefaultPassword" -Value ""
+# Drop any count left by the answer file so autologon never expires.
+Remove-ItemProperty -Path $WinlogonPath -Name "AutoLogonCount" -ErrorAction SilentlyContinue
 Write-Log "  Autologon enabled for local account '$currentUser'."
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1477,7 +1673,25 @@ Write-Log "  Autologon enabled for local account '$currentUser'."
 # Launch Big Picture here too, hold the loader until Steam's UI has painted,
 # then signal the loader to close — so the machine goes straight into Steam on
 # the first boot exactly like every boot after it.
+# Drivers, the UCPD change and Windows updates all finish on a restart. If one
+# is pending, restart now instead of launching Big Picture; autologon plus the
+# GameMode-Login task bring the machine straight back into Big Picture.
+$needReboot = (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
+              (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") -or
+              (Test-Path (Join-Path $env:ProgramData "DriverUpdate\reboot-pending.flag")) -or
+              (Test-Path (Join-Path $env:ProgramData "WindowsUpdateCheck\reboot-pending.flag")) -or
+              [bool]$script:DefaultBrowserPending
+Remove-Item (Join-Path $env:ProgramData "DriverUpdate\reboot-pending.flag"), (Join-Path $env:ProgramData "WindowsUpdateCheck\reboot-pending.flag") -Force -ErrorAction SilentlyContinue
+
 Write-Log "=== Launching Steam Big Picture ==="
+if ($needReboot -and -not $NoReboot) {
+    Write-Log "  A restart is pending — restarting now; the next login goes straight into Big Picture."
+    Set-BootStatus "Restarting to finish setup..."
+    Start-Sleep -Seconds 4
+    Write-Log "==== first-boot-tweaks.ps1 finished (restarting) ===="
+    Restart-Computer -Force
+    exit 0
+}
 try {
     $steamExeFinal = "${env:ProgramFiles(x86)}\Steam\steam.exe"
     if (Test-Path $steamExeFinal) {
@@ -1511,6 +1725,10 @@ if ($loaderProc) {
         if (-not $loaderProc.HasExited) { $loaderProc.CloseMainWindow() | Out-Null }
         if (-not $loaderProc.HasExited) { Stop-Process -Id $loaderProc.Id -Force -ErrorAction SilentlyContinue }
     } catch {}
+}
+# Give Big Picture foreground focus back now the splash is gone.
+if (Test-Path "${env:ProgramFiles(x86)}\Steam\steam.exe") {
+    Start-Process -FilePath "${env:ProgramFiles(x86)}\Steam\steam.exe" -ArgumentList "steam://open/bigpicture" -ErrorAction SilentlyContinue
 }
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -246,8 +246,9 @@ $exitCode  = 0
 $rebootNeeded = $false
 try {
     $search  = Search-WindowsUpdates
-    $updates = @($search.Result.Updates)
-    Write-Log "  $($updates.Count) Windows update(s) offered."
+    # BrowseOnly = Microsoft's optional "preview" releases; never auto-install those.
+    $updates = @($search.Result.Updates | Where-Object { -not $_.BrowseOnly })
+    Write-Log "  $($updates.Count) Windows update(s) offered (preview updates excluded)."
 
     # Split into security (install now) and the rest (prompt / delay).
     $security = @($updates | Where-Object { Test-IsSecurityUpdate $_ })
@@ -343,7 +344,11 @@ try {
         [void](Read-Host)
     }
 
-    if ($rebootNeeded) { Write-Log "  A reboot is required to finish installing one or more updates." "Yellow" }
+    if ($rebootNeeded) {
+        Write-Log "  A reboot is required to finish installing one or more updates." "Yellow"
+        Set-Content -Path (Join-Path $StateDir "reboot-pending.flag") -Value (Get-Date -Format o) -ErrorAction SilentlyContinue
+        if ($Mode -eq "Notify") { Show-Toast -Title "Restart needed" -Body "Windows security updates were installed. Restart when convenient to finish." }
+    }
 }
 catch {
     Write-Log "  Windows update run failed (non-fatal): $_" "Red"

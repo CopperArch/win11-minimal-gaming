@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Fullscreen "GAMING" boot loader — a black, topmost splash with a moving
     3D starfield, a big GAMING logo, a progress ring with a light spinning
@@ -54,7 +54,7 @@ param(
     [string]$StatusFile     = (Join-Path $env:ProgramData "GameMode\boot-status.txt"),
     [string]$Title          = "GAMING",
     [string]$Subtitle       = "GAME MODE",
-    [int]   $TimeoutSeconds = 3600
+    [int]   $TimeoutSeconds = 7200   # first boot now also installs Windows updates
 )
 
 Add-Type -AssemblyName System.Windows.Forms

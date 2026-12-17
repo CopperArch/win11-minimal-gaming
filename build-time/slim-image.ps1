@@ -83,6 +83,12 @@ $EsdPath  = Join-Path $ExtractDir "sources\install.esd"
 $MountDir = Join-Path (Split-Path -Parent $ExtractDir) "mount"
 $SlimTemp = Join-Path (Split-Path -Parent $ExtractDir) "install-slim.wim"
 
+# Some Microsoft media ship install.esd instead of install.wim. Servicing needs
+# a WIM, and STEP 2 exports the Pro index anyway, so treat the ESD as the source.
+if (-not (Test-Path $WimPath) -and (Test-Path $EsdPath)) {
+    Write-Log "Source has install.esd (no install.wim) — servicing from the ESD." "Yellow"
+    $WimPath = $EsdPath
+}
 if (-not (Test-Path $WimPath)) {
     throw "install.wim not found at $WimPath — run this after the ISO has been extracted, before oscdimg rebuild."
 }
@@ -123,6 +129,7 @@ Remove-Item $SlimTemp -Force -ErrorAction SilentlyContinue
 Export-WindowsImage -SourceImagePath $WimPath -SourceIndex $proIndex `
     -DestinationImagePath $SlimTemp -CompressionType Max | Out-Null
 Remove-Item $WimPath -Force
+$WimPath = Join-Path $ExtractDir "sources\install.wim"   # always a WIM from here on (ESD source handled above)
 Move-Item $SlimTemp $WimPath
 Write-Log "  Single-edition export done — install.wim is now $(Get-SizeGB $WimPath)GB."
 
@@ -419,6 +426,33 @@ try {
         if (-not $unloaded) {
             throw "Could not unload $hiveKey after servicing it — a handle is still open. Aborting before commit rather than risk an inconsistent image."
         }
+    }
+
+    # ContentDeliveryManager values are PER-USER settings (read from HKCU), so
+    # the HKLM copies above alone never took effect. Write them into the Default
+    # user profile hive too — every new account (incl. "Gamer") is created from it.
+    $defUserHive = Join-Path $MountDir "Users\Default\NTUSER.DAT"
+    $defUserKey  = "HKLM\SLIM_OFFLINE_DEFUSER"
+    & reg load $defUserKey $defUserHive | Out-Null
+    try {
+        $cdmUser = "$defUserKey\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+        foreach ($v in @("ContentDeliveryAllowed", "SilentInstalledAppsEnabled", "OemPreInstalledAppsEnabled",
+                         "PreInstalledAppsEnabled", "PreInstalledAppsEverEnabled", "SubscribedContentEnabled",
+                         "SystemPaneSuggestionsEnabled", "SoftLandingEnabled",
+                         "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled",
+                         "SubscribedContent-338393Enabled", "SubscribedContent-353694Enabled",
+                         "SubscribedContent-353696Enabled", "SubscribedContent-353698Enabled")) {
+            & reg add $cdmUser /v $v /t REG_DWORD /d 0 /f | Out-Null
+        }
+        Write-Log "  Default-user ContentDeliveryManager values set."
+    } finally {
+        [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+        $duUnloaded = $false
+        for ($i = 0; $i -lt 5 -and -not $duUnloaded; $i++) {
+            & reg unload $defUserKey 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $duUnloaded = $true } else { Start-Sleep -Seconds 2 }
+        }
+        if (-not $duUnloaded) { throw "Could not unload $defUserKey — a handle is still open." }
     }
 
     # ═══════════════════════════════════════════════════════════════════════

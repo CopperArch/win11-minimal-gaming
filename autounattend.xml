@@ -177,13 +177,18 @@
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
+      <!-- Autologon ON from the very first boot, so the first logon (and the
+           first-boot setup it triggers) needs no click at the sign-in screen.
+           High LogonCount = effectively permanent; first-boot-tweaks.ps1 also
+           removes the count and writes the registry values autologon needs. -->
       <AutoLogon>
-        <Enabled>false</Enabled>
-        <!-- Left disabled HERE on purpose - first-boot-tweaks.ps1 turns
-             autologon on itself after confirming the account exists, to
-             avoid two mechanisms fighting over the same Winlogon keys
-             during OOBE finalize. Boots straight to desktop, no login
-             screen. -->
+        <Username>Gamer</Username>
+        <Enabled>true</Enabled>
+        <LogonCount>9999999</LogonCount>
+        <Password>
+          <Value></Value>
+          <PlainText>true</PlainText>
+        </Password>
       </AutoLogon>
 
       <!-- Runs once at first login, with administrative rights (this
