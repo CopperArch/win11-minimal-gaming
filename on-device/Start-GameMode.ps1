@@ -149,7 +149,9 @@ try {
 # ── Hold the splash until Big Picture's UI is up (capped) then reveal ──
 try {
     $waitedMs = 0
-    while ($waitedMs -lt 25000 -and -not (Get-Process -Name steamwebhelper -ErrorAction SilentlyContinue)) {
+    # 90s cap: on the first login Steam downloads a ~240 MB self-update before
+    # Big Picture appears; 25s let the desktop show through mid-update.
+    while ($waitedMs -lt 90000 -and -not (Get-Process -Name steamwebhelper -ErrorAction SilentlyContinue)) {
         Start-Sleep -Milliseconds 500
         [System.Windows.Forms.Application]::DoEvents()
         $waitedMs += 500
