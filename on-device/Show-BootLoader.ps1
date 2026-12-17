@@ -352,6 +352,20 @@ $form.Add_Paint({
 
     # "GAME MODE" heading + live status line beneath the ring.
     $subY  = $cy + $R + ($R * 0.35)
+    # Soft dark band behind the heading + status so the scrolling crawl text
+    # passing underneath never makes them hard to read (fades out top/bottom).
+    $bandTop = [single]($subY - $R * 0.25); $bandH = [single]($R * 2.2)
+    $bandRect = New-Object System.Drawing.RectangleF(0, $bandTop, [single]$script:W, $bandH)
+    $band = New-Object System.Drawing.Drawing2D.LinearGradientBrush($bandRect,
+        [System.Drawing.Color]::FromArgb(0, 0, 0, 0), [System.Drawing.Color]::FromArgb(0, 0, 0, 0),
+        [System.Drawing.Drawing2D.LinearGradientMode]::Vertical)
+    $blend = New-Object System.Drawing.Drawing2D.ColorBlend(4)
+    $blend.Colors    = @([System.Drawing.Color]::FromArgb(0, 0, 0, 0), [System.Drawing.Color]::FromArgb(235, 0, 0, 0),
+                         [System.Drawing.Color]::FromArgb(235, 0, 0, 0), [System.Drawing.Color]::FromArgb(0, 0, 0, 0))
+    $blend.Positions = @([single]0, [single]0.25, [single]0.75, [single]1)
+    $band.InterpolationColors = $blend
+    $g.FillRectangle($band, $bandRect)
+    $band.Dispose()
     $subRect = New-Object System.Drawing.RectangleF(0, [single]$subY, [single]$script:W, [single]($R * 0.4))
     $g.DrawString($Subtitle, $script:subFont, $script:subBrush, $subRect, $script:centerFmt)
 
