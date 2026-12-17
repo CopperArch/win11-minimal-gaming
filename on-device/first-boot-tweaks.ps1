@@ -136,7 +136,7 @@ function Wait-ForNetwork {
     param([int]$TimeoutSec = 300)
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     do {
-        try { if (Test-Connection -ComputerName "8.8.8.8" -Count 1 -Quiet -ErrorAction SilentlyContinue) { return $true } } catch {}
+        # HTTP probe (Windows' own connectivity-check URL); ICMP is often blocked.
         try {
             $r = Invoke-WebRequest -Uri "http://www.msftconnecttest.com/connecttest.txt" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
             if ($r.StatusCode -eq 200) { return $true }
