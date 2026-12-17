@@ -85,4 +85,7 @@ if (-not (Test-Path $linkPath)) { New-Item -ItemType Junction -Path $linkPath -T
 Write-Step "Starting the build (1.5-2.5 hours)..."
 $buildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoDir "Build-Iso.ps1"), "-NoGui", "-OutDir", $OutDir)
 if (Test-Path (Join-Path $cacheBuild "windows11.iso.complete")) { $buildArgs += "-SkipDownload" }
+# Continue, not Stop: the build's console output includes native stderr lines
+# (curl, DISM), which PS 5.1 would otherwise turn into a terminating error here.
+$ErrorActionPreference = "Continue"
 & powershell.exe @buildArgs

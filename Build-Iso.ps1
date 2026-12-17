@@ -130,7 +130,12 @@ function Install-Adk {
     try {
         & $Log "    Downloading adksetup.exe from Microsoft..."
         $curl = Join-Path $env:SystemRoot "System32\curl.exe"
-        if (Test-Path $curl) { & $curl -fsSL --retry 3 -o $exe $url; if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" } }
+        if (Test-Path $curl) {
+            $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"   # curl stderr != failure
+            & $curl -fsSL --retry 3 -o $exe $url 2>&1 | Out-Null
+            $code = $LASTEXITCODE; $ErrorActionPreference = $prevEAP
+            if ($code -ne 0) { throw "curl exit $code" }
+        }
         else { $ProgressPreference = "SilentlyContinue"; Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe }
         & $Log "    Installing Deployment Tools only (a few minutes)..."
         $p = Start-Process -FilePath $exe -ArgumentList "/quiet", "/norestart", "/ceip", "off", "/features", "OptionId.DeploymentTools" -Wait -PassThru

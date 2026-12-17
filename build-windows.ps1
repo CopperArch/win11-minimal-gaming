@@ -201,8 +201,14 @@ if ($SkipDownload -and (Test-Path $isoDownloadPath) -and (Test-Path $isoDoneMark
     # than Windows PowerShell 5.1's Invoke-WebRequest for an ~8 GB file.
     $curl = Join-Path $env:SystemRoot "System32\curl.exe"
     if (Test-Path $curl) {
-        & $curl -fL --retry 5 --retry-delay 10 -C - -o $isoDownloadPath $url
-        if ($LASTEXITCODE -ne 0) { throw "ISO download failed (curl exit $LASTEXITCODE). Re-run to resume." }
+        # curl writes progress/retry notices to stderr; under EAP=Stop PS 5.1
+        # turns those into terminating errors whenever output is redirected
+        # (GUI job, logging) — same issue as oscdimg below. Judge by exit code.
+        $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        & $curl -fL --retry 5 --retry-delay 10 -C - -o $isoDownloadPath $url 2>&1 |
+            Where-Object { "$_" -match 'curl:|Warning' } | ForEach-Object { Write-Host "  $_" }
+        $curlExit = $LASTEXITCODE; $ErrorActionPreference = $prevEAP
+        if ($curlExit -ne 0) { throw "ISO download failed (curl exit $curlExit). Re-run to resume." }
     } else {
         $ProgressPreference = "SilentlyContinue"
         Invoke-WebRequest -Uri $url -OutFile $isoDownloadPath -UseBasicParsing
