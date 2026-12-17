@@ -287,10 +287,13 @@ Copy-Item (Join-Path $ScriptDir "on-device\Update-Windows.ps1") $oemScripts -For
 # -u2 -udfver102: UDF revision 1.02, matching what real Windows ISOs use —
 #   lets install.esd sit as one file with no splitting needed
 # -bootdata: dual boot catalog entries — platform 0 (BIOS, etfsboot.com)
-#   and platform 0xEF (UEFI, efisys_noprompt.bin — no-keypress-prompt
-#   variant, the right choice for USB rather than optical media)
+#   and platform 0xEF (UEFI, efisys.bin — the "Press any key to boot from
+#   CD/DVD" variant Microsoft's own media uses). NOT efisys_noprompt.bin:
+#   with no prompt, every restart during Setup boots the installer again
+#   while the USB stays plugged in (and first in boot order), so Setup loops
+#   ("It looks like you started an upgrade..."). Found in the VM boot test.
 Write-Host "==> Rebuilding as a hybrid BIOS+UEFI bootable ISO..."
-$bootData = '2#p0,e,b"{0}\boot\etfsboot.com"#pEF,e,b"{0}\efi\microsoft\boot\efisys_noprompt.bin"' -f $extractDir
+$bootData = '2#p0,e,b"{0}\boot\etfsboot.com"#pEF,e,b"{0}\efi\microsoft\boot\efisys.bin"' -f $extractDir
 # oscdimg writes its normal progress output to stderr, not just actual
 # errors — with the global $ErrorActionPreference = "Stop" in effect,
 # PowerShell 5.1 treats ANY stderr line from a native command as a

@@ -33,6 +33,8 @@ The one-liner:
 > Needs ~40 GB free on `C:` and an internet connection. Re-running is safe — the Windows download is reused.
 
 Flash the ISO to USB with [Rufus](https://rufus.ie) (**"DD / ISO image"** mode) and install.
+When booting the USB, **press any key** at *"Press any key to boot from CD or DVD"* — after that, restarts
+fall through to the installed disk on their own, even with the USB still plugged in.
 
 ---
 
