@@ -8,7 +8,7 @@
       1. Self-elevates (prompts for admin via UAC) — the build servicing
          stage needs Administrator for DISM / Mount-WindowsImage.
       2. Makes sure oscdimg.exe exists; if not, installs the free Windows
-         ADK "Deployment Tools" via winget and locates it.
+         ADK "Deployment Tools" straight from Microsoft and locates it.
       3. Runs build-windows.ps1 (auto-downloading the latest Windows 11,
          English International, 64-bit — see build-windows.ps1's
          -Language header — resolved live, never a stale SKU), writing the
@@ -118,6 +118,34 @@ function Find-Oscdimg {
     return $null
 }
 
+# Installs ONLY the ADK "Deployment Tools" feature (oscdimg.exe) straight from
+# Microsoft. Deliberately not winget-first: on a freshly installed Windows,
+# winget isn't registered until App Installer finishes updating itself (minutes
+# after first login), which made the one-liner fail on exactly the clean
+# machines it's meant for. winget remains a fallback.
+function Install-Adk {
+    param([scriptblock]$Log = { param($m) Write-Host $m })
+    $url = "https://go.microsoft.com/fwlink/?linkid=2337875"   # adksetup.exe (ADK 10.1.28000), from winget's Microsoft.WindowsADK manifest
+    $exe = Join-Path $env:TEMP "adksetup.exe"
+    try {
+        & $Log "    Downloading adksetup.exe from Microsoft..."
+        $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+        if (Test-Path $curl) { & $curl -fsSL --retry 3 -o $exe $url; if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" } }
+        else { $ProgressPreference = "SilentlyContinue"; Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe }
+        & $Log "    Installing Deployment Tools only (a few minutes)..."
+        $p = Start-Process -FilePath $exe -ArgumentList "/quiet", "/norestart", "/ceip", "off", "/features", "OptionId.DeploymentTools" -Wait -PassThru
+        & $Log "    adksetup exit code: $($p.ExitCode)"
+    } catch {
+        & $Log "    Direct ADK install failed: $_"
+    }
+    if (Find-Oscdimg) { return $true }
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        & $Log "    Trying winget as a fallback..."
+        & winget install --id Microsoft.WindowsADK -e --source winget --silent --accept-source-agreements --accept-package-agreements *>&1 | ForEach-Object { & $Log "$_" }
+    }
+    return [bool](Find-Oscdimg)
+}
+
 # ═══════════════════════════════════════════════════════════════════════════
 # PLAIN CONSOLE PATH (-NoGui) — the original behavior, unchanged.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -131,11 +159,8 @@ if ($NoGui) {
 
         $oscdimg = Find-Oscdimg
         if (-not $oscdimg) {
-            Write-Host "==> oscdimg.exe not found — installing the Windows ADK (Deployment Tools) via winget..." -ForegroundColor Cyan
-            if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-                throw "winget isn't available on this machine. Install the Windows ADK 'Deployment Tools' feature manually from https://learn.microsoft.com/windows-hardware/get-started/adk-install then re-run."
-            }
-            & winget install --id Microsoft.WindowsADK -e --accept-source-agreements --accept-package-agreements
+            Write-Host "==> oscdimg.exe not found — installing the Windows ADK (Deployment Tools) from Microsoft..." -ForegroundColor Cyan
+            Install-Adk | Out-Null
             $oscdimg = Find-Oscdimg
             if (-not $oscdimg) {
                 throw "The ADK install finished but oscdimg.exe still isn't present. Make sure the 'Deployment Tools' feature was selected, then re-run."
@@ -313,15 +338,10 @@ $form.Add_Shown({
     Add-LogLine "==> Checking for oscdimg.exe (Windows ADK Deployment Tools)..."
     $oscdimg = Find-Oscdimg
     if (-not $oscdimg) {
-        Add-LogLine "==> Not found — installing the Windows ADK via winget (this can take a few minutes)..."
+        Add-LogLine "==> Not found — installing the Windows ADK (Deployment Tools) from Microsoft (a few minutes)..."
         $stageLabel.Text = "Installing the Windows ADK (Deployment Tools) prerequisite..."
-        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Add-LogLine "[ERR] winget isn't available on this machine. Install the Windows ADK 'Deployment Tools' feature manually: https://learn.microsoft.com/windows-hardware/get-started/adk-install"
-            $stageLabel.Text = "Failed."
-            $closeButton.Enabled = $true; $closeButton.Text = "Close"
-            return
-        }
-        & winget install --id Microsoft.WindowsADK -e --accept-source-agreements --accept-package-agreements *>&1 | ForEach-Object { Add-LogLine $_.ToString() }
+        [System.Windows.Forms.Application]::DoEvents()
+        Install-Adk -Log { param($m) Add-LogLine "$m"; [System.Windows.Forms.Application]::DoEvents() } | Out-Null
         $oscdimg = Find-Oscdimg
         if (-not $oscdimg) {
             Add-LogLine "[ERR] The ADK install finished but oscdimg.exe still isn't present. Make sure the 'Deployment Tools' feature was selected, then re-run."
