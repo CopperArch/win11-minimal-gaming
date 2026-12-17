@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Login launcher that boots this machine straight into Steam Big Picture.
 
@@ -164,6 +164,9 @@ try {
         $splashForm.Close()
     }
     Write-Log "Boot splash dismissed after ~$([math]::Round($waitedMs/1000))s"
+    # The splash re-takes foreground every frame while it's up, so hand focus
+    # back to Big Picture explicitly once it's gone (keyboard/controller input).
+    if (Test-Path $steamExe) { Start-Process -FilePath $steamExe -ArgumentList "steam://open/bigpicture" -ErrorAction SilentlyContinue }
 } catch {
     Write-Log "Error dismissing splash (non-fatal): $_"
     try { if ($loaderProc -and -not $loaderProc.HasExited) { Stop-Process -Id $loaderProc.Id -Force -ErrorAction SilentlyContinue } } catch {}

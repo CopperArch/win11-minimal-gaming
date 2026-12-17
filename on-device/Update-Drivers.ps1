@@ -41,7 +41,10 @@
 param(
     [Parameter(ParameterSetName = "Auto")]        [switch]$Auto,
     [Parameter(ParameterSetName = "Interactive")] [switch]$Interactive,
-    [Parameter(ParameterSetName = "Notify")]      [switch]$Notify
+    [Parameter(ParameterSetName = "Notify")]      [switch]$Notify,
+    # Exclude Display-class drivers. Used by the weekly task so Windows Update
+    # can never replace the newer vendor GPU driver installed at first boot.
+    [switch]$SkipDisplay
 )
 
 $ErrorActionPreference = "Stop"
@@ -173,6 +176,11 @@ $exitCode  = 0
 try {
     $search  = Search-Drivers
     $updates = @($search.Result.Updates)
+    if ($SkipDisplay) {
+        $before  = $updates.Count
+        $updates = @($updates | Where-Object { "$($_.DriverClass)" -ne "Display" })
+        if ($before -ne $updates.Count) { Write-Log "  Skipped $($before - $updates.Count) display driver(s) (-SkipDisplay; vendor GPU driver stays in charge)." }
+    }
     Write-Log "  $($updates.Count) driver update(s) offered."
 
     if ($updates.Count -eq 0) {
@@ -193,7 +201,10 @@ try {
     elseif ($Mode -eq "Auto") {
         foreach ($u in $updates) { Write-Log "    - $($u.Title)" }
         $ir = Install-DriverSet -Session $search.Session -Updates $updates
-        if ($ir.RebootRequired) { Write-Log "  A reboot is required to finish applying one or more drivers." "Yellow" }
+        if ($ir.RebootRequired) {
+            Write-Log "  A reboot is required to finish applying one or more drivers." "Yellow"
+            Set-Content -Path (Join-Path $LogDir "reboot-pending.flag") -Value (Get-Date -Format o) -ErrorAction SilentlyContinue
+        }
     }
     else {
         # Interactive

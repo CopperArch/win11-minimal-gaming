@@ -32,17 +32,17 @@
     https://learn.microsoft.com/windows-hardware/get-started/adk-install
     — you only need the "Deployment Tools" feature, not the whole ADK.
 
+.PARAMETER Language
+    ISO language, as Microsoft's download page names it. Default "English
+    International" (the European/UK English ISO; matches autounattend.xml's
+    en-GB settings). Resolved at runtime against the CURRENT release.
+
 .PARAMETER WinSkuId
-    Microsoft's internal SKU id for the ISO language/edition combo, on the
-    microsoft.com/software-download/windows11 page.
-    20047 = Windows 11, English International (UK) — the default, matches
-    autounattend.xml's en-GB settings. This always resolves to whatever
-    Windows 11 build Microsoft currently serves for that SKU (24H2, 25H2,
-    26H2, ... automatically — no update needed for a same-generation feature
-    update). It does NOT follow Microsoft to a future different-generation
-    release (e.g. a hypothetical "Windows 12") that gets its own separate
-    download page — see the "WHEN WINDOWS 12 SHIPS" comment block above the
-    download-link resolution in this file for what to update when that's real.
+    Optional override: a raw Microsoft SKU id. Normally leave empty. SKU ids
+    change with EVERY Windows release (the old default 20047 belonged to an
+    earlier release), so by default the script reads the current release's
+    edition id from microsoft.com/software-download/windows11 and looks up the
+    SKU for -Language — always the newest Windows 11 Microsoft serves.
 
 .PARAMETER SkipDownload
     If a previous run already downloaded build\windows11.iso, reuse it
@@ -58,7 +58,8 @@
 #>
 param(
     [string]$OscdimgPath = "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe",
-    [string]$WinSkuId = "20047",
+    [string]$Language = "English International",
+    [string]$WinSkuId,
     [switch]$SkipDownload,
     [string]$OutDir
 )
@@ -89,12 +90,13 @@ New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 Set-Location $BuildDir
 
 $isoDownloadPath = Join-Path $BuildDir "windows11.iso"
+$isoDoneMarker   = "$isoDownloadPath.complete"   # written only after a full, successful download
 
 # ── 1. Resolve a download link from Microsoft, unless reusing a prior download ──
-if ($SkipDownload -and (Test-Path $isoDownloadPath)) {
+if ($SkipDownload -and (Test-Path $isoDownloadPath) -and (Test-Path $isoDoneMarker)) {
     Write-Host "==> -SkipDownload set and $isoDownloadPath already exists — reusing it."
 } else {
-    Write-Host "==> Fetching a download link for SKU $WinSkuId from Microsoft..."
+    Write-Host "==> Fetching a download link for the latest Windows 11 ($Language) from Microsoft..."
     # ═══════════════════════════════════════════════════════════════════════
     # WHEN WINDOWS 12 (or any future major release with its OWN download page)
     # SHIPS, UPDATE THESE FOUR VALUES — everything below them is generic and
@@ -120,7 +122,8 @@ if ($SkipDownload -and (Test-Path $isoDownloadPath)) {
     $OrgId = "y6jn8c31"
     $ProfileId = "606624d44113"
     $InstanceId = "560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175"
-    $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    $pageUrl = "https://www.microsoft.com/en-us/software-download/windows11"
 
     # One full handshake attempt with a fresh session. Returns the download
     # Uri, or $null if Microsoft's anti-bot layer handed back an empty/soft
@@ -144,9 +147,25 @@ if ($SkipDownload -and (Test-Path $isoDownloadPath)) {
         Invoke-WebRequest -UseBasicParsing -WebSession $webSession -UserAgent $ua `
             -Uri "https://ov-df.microsoft.com/?session_id=$SessionId&CustomerId=$InstanceId&PageId=si&w=$w&mdt=$mdtNow&rticks=$rticks" | Out-Null
 
+        # Resolve the CURRENT release's edition id + the SKU for $Language
+        # (unless an explicit -WinSkuId override was given).
+        $sku = $WinSkuId
+        if (-not $sku) {
+            $page = (Invoke-WebRequest -UseBasicParsing -UserAgent $ua -Uri $pageUrl).Content
+            $ed = [regex]::Match($page, '<option value="(\d+)">Windows 11 \(multi-edition ISO')
+            if (-not $ed.Success) { throw "Could not find the Windows 11 edition id on $pageUrl." }
+            $skuRaw = Invoke-RestMethod -UseBasicParsing -WebSession $webSession -UserAgent $ua `
+                -Headers @{ "Accept" = "application/json"; "Referer" = $pageUrl } `
+                -Uri "https://www.microsoft.com/software-download-connector/api/getskuinformationbyproductedition?profile=$ProfileId&ProductEditionId=$($ed.Groups[1].Value)&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID=$SessionId"
+            $skuInfo = if ($skuRaw -is [string]) { $skuRaw | ConvertFrom-Json } else { $skuRaw }
+            $match = $skuInfo.Skus | Where-Object { $_.LocalizedLanguage -eq $Language -or $_.Language -eq $Language } | Select-Object -First 1
+            if (-not $match) { throw "Language '$Language' not offered. Available: $(($skuInfo.Skus.LocalizedLanguage) -join ', ')" }
+            $sku = $match.Id
+            Write-Host "  Release edition $($ed.Groups[1].Value), SKU $sku ($($match.LocalizedLanguage))"
+        }
         $linksRaw = Invoke-RestMethod -UseBasicParsing -WebSession $webSession -UserAgent $ua `
             -Headers @{ "Accept" = "application/json"; "Referer" = "https://www.microsoft.com/software-download/windows11" } `
-            -Uri "https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku?profile=$ProfileId&productEditionId=undefined&SKU=$WinSkuId&friendlyFileName=undefined&Locale=en-US&sessionID=$SessionId"
+            -Uri "https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku?profile=$ProfileId&productEditionId=undefined&SKU=$sku&friendlyFileName=undefined&Locale=en-US&sessionID=$SessionId"
         # The body is often a JSON *string* containing JSON (double-encoded),
         # so ConvertFrom-Json may need a second pass to reach the object.
         $links = if ($linksRaw -is [string]) { $linksRaw | ConvertFrom-Json } else { $linksRaw }
@@ -176,8 +195,19 @@ if ($SkipDownload -and (Test-Path $isoDownloadPath)) {
         throw "No download link after $maxAttempts attempts — Microsoft's anti-bot layer (IP/session based) is throttling this network. Wait ~15 min and retry, or download the ISO manually from https://www.microsoft.com/software-download/windows11 to build\windows11.iso and re-run with -SkipDownload."
     }
 
+    Remove-Item $isoDoneMarker -Force -ErrorAction SilentlyContinue
     Write-Host "==> Got a link (expires in ~24h). Downloading..."
-    Invoke-WebRequest -Uri $url -OutFile $isoDownloadPath
+    # curl.exe (built into Windows 10/11): resumable + retries, and far faster
+    # than Windows PowerShell 5.1's Invoke-WebRequest for an ~8 GB file.
+    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $curl) {
+        & $curl -fL --retry 5 --retry-delay 10 -C - -o $isoDownloadPath $url
+        if ($LASTEXITCODE -ne 0) { throw "ISO download failed (curl exit $LASTEXITCODE). Re-run to resume." }
+    } else {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri $url -OutFile $isoDownloadPath -UseBasicParsing
+    }
+    Set-Content -Path $isoDoneMarker -Value (Get-Date -Format o)
 }
 
 # ── 2. Mount the ISO — Windows reads its UDF format natively ────────────
