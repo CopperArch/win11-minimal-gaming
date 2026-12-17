@@ -5,7 +5,7 @@
 .DESCRIPTION
     Paste into PowerShell on any Windows 10/11 PC:
 
-        irm https://raw.githubusercontent.com/CopperArch/win11-minimal-gaming/main/get.ps1 | iex
+        irm https://raw.githubusercontent.com/CopperArch/win11-minimal-gaming/master/get.ps1 | iex
 
     It elevates itself (one UAC prompt), downloads the latest copy of this
     repository, installs the one prerequisite (Windows ADK Deployment Tools,
@@ -18,7 +18,7 @@
     reused from the work folder.
 
     Environment overrides (optional, set before running the one-liner):
-      $env:W11MG_BRANCH   repo branch to build from     (default: main)
+      $env:W11MG_BRANCH   repo branch to build from     (default: master)
       $env:W11MG_WORKDIR  scratch folder for the build  (default: C:\Win11-Minimal-Build)
       $env:W11MG_OUTDIR   where the finished ISO goes   (default: your Downloads)
 #>
@@ -26,7 +26,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference    = "SilentlyContinue"
 
 $Repo    = "CopperArch/win11-minimal-gaming"
-$Branch  = if ($env:W11MG_BRANCH)  { $env:W11MG_BRANCH }  else { "main" }
+$Branch  = if ($env:W11MG_BRANCH)  { $env:W11MG_BRANCH }  else { "master" }
 $WorkDir = if ($env:W11MG_WORKDIR) { $env:W11MG_WORKDIR } else { Join-Path $env:SystemDrive "Win11-Minimal-Build" }
 $OutDir  = if ($env:W11MG_OUTDIR)  { $env:W11MG_OUTDIR }  else { Join-Path $env:USERPROFILE "Downloads" }
 $SelfUrl = "https://raw.githubusercontent.com/$Repo/$Branch/get.ps1"

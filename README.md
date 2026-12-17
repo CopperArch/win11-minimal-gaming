@@ -18,7 +18,7 @@ Install it, and the machine boots straight into Steam Big Picture with every dri
 Open **PowerShell** on any Windows 10/11 PC and paste:
 
 ```powershell
-irm https://raw.githubusercontent.com/CopperArch/win11-minimal-gaming/main/get.ps1 | iex
+irm https://raw.githubusercontent.com/CopperArch/win11-minimal-gaming/master/get.ps1 | iex
 ```
 
 That's it. Accept the UAC prompt, and about 1.5–2.5 hours later **`Win11-Minimal.iso`** is in your **Downloads** folder.
