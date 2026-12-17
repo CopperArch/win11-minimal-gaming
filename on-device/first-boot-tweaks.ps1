@@ -1541,15 +1541,27 @@ try {
             Unblock-File -Path $sufExe.FullName -ErrorAction SilentlyContinue
             $sufKeep = Join-Path $GameModeDir "SetUserFTA.exe"
             Copy-Item -Path $sufExe.FullName -Destination $sufKeep -Force
-            $assocs = @("https", "http", ".html", ".htm")
-            foreach ($assocKey in $assocs) { & $sufKeep $assocKey $heliumProgId | Out-Null }
+            # The free Personal Edition periodically shows a "Thank you for using"
+            # message box and blocks until someone clicks OK — which stalled first
+            # boot behind the loader (found in the VM test). Run it via a helper
+            # that closes that dialog automatically, now and again at next logon.
+            $helper = Join-Path $GameModeDir "Set-DefaultBrowser.ps1"
+            @"
+`$exe = '$sufKeep'; `$progId = '$heliumProgId'
+foreach (`$a in 'https','http','.html','.htm') {
+    `$p = Start-Process -FilePath `$exe -ArgumentList `$a, `$progId -PassThru -WindowStyle Hidden
+    for (`$i = 0; `$i -lt 60 -and -not `$p.HasExited; `$i++) {
+        Start-Sleep -Milliseconds 500; `$p.Refresh()
+        if (`$p.MainWindowHandle -ne 0) { [void]`$p.CloseMainWindow() }   # dismiss the Personal Edition message box
+    }
+    if (-not `$p.HasExited) { Stop-Process -Id `$p.Id -Force -ErrorAction SilentlyContinue }
+}
+"@ | Set-Content -Path $helper -Encoding ASCII
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper
             # Re-apply at next logon (after UCPD is off); RunOnce entries delete themselves.
-            $cmdFile = Join-Path $GameModeDir "Set-DefaultBrowser.cmd"
-            (@("@echo off") + ($assocs | ForEach-Object { "`"$sufKeep`" $_ $heliumProgId" })) |
-                Set-Content -Path $cmdFile -Encoding ASCII
             New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Force -ErrorAction SilentlyContinue | Out-Null
             Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "SetDefaultBrowser" `
-                -Value "cmd.exe /c `"$cmdFile`""
+                -Value "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$helper`""
             $script:DefaultBrowserPending = $true
             Write-Log "  Set Helium as default for https/http/.html/.htm (re-applied once at next logon, after UCPD is disabled)."
         } else {
