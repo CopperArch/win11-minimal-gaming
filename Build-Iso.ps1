@@ -170,9 +170,12 @@ if ($NoGui) {
 
         Write-Host "==> Building Win11-Minimal.iso -> $OutDir" -ForegroundColor Cyan
         Write-Host "    (downloads ~8.5GB from Microsoft + runs a servicing pass — this takes a while)" -ForegroundColor DarkGray
-        $buildArgs = @("-OscdimgPath", $oscdimg, "-OutDir", $OutDir)
-        if ($SkipDownload) { $buildArgs += "-SkipDownload" }
-        if ($WinSkuId)     { $buildArgs += @("-WinSkuId", $WinSkuId) }
+        # Hashtable splatting: an ARRAY of "-Name", value strings is passed to a
+        # script as positional values, so -OscdimgPath received the literal
+        # text "-OscdimgPath" and the build aborted with "oscdimg.exe not found".
+        $buildArgs = @{ OscdimgPath = $oscdimg; OutDir = $OutDir }
+        if ($SkipDownload) { $buildArgs["SkipDownload"] = $true }
+        if ($WinSkuId)     { $buildArgs["WinSkuId"] = $WinSkuId }
         & $BuildScript @buildArgs
 
         $finalIso = Join-Path $OutDir "Win11-Minimal.iso"
