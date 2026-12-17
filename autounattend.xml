@@ -91,9 +91,15 @@
       </RunSynchronous>
 
       <UserData>
+        <!-- Microsoft's public GENERIC install key for Windows 11 Pro. It only
+             selects the edition so Setup skips the "Product key" page (without
+             it, current Setup stops there and waits). It does NOT activate:
+             activate later with your own key from Settings > Activation. -->
+        <ProductKey>
+          <Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key>
+          <WillShowUI>OnError</WillShowUI>
+        </ProductKey>
         <AcceptEula>true</AcceptEula>
-        <!-- No product key: installs unactivated, activate later with a
-             real key from Settings > Activation whenever you want to. -->
       </UserData>
 
       <!-- The slimmed install.wim/install.esd this project builds only
