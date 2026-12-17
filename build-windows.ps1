@@ -205,7 +205,7 @@ if ($SkipDownload -and (Test-Path $isoDownloadPath) -and (Test-Path $isoDoneMark
         # turns those into terminating errors whenever output is redirected
         # (GUI job, logging) — same issue as oscdimg below. Judge by exit code.
         $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-        & $curl -fL --retry 5 --retry-delay 10 -C - -o $isoDownloadPath $url 2>&1 |
+        & $curl -fL --retry 5 --retry-delay 10 --retry-all-errors -C - -o $isoDownloadPath $url 2>&1 |
             Where-Object { "$_" -match 'curl:|Warning' } | ForEach-Object { Write-Host "  $_" }
         $curlExit = $LASTEXITCODE; $ErrorActionPreference = $prevEAP
         if ($curlExit -ne 0) { throw "ISO download failed (curl exit $curlExit). Re-run to resume." }

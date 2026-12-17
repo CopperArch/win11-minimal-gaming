@@ -222,12 +222,16 @@ function Get-File {
     Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
     $curl = Join-Path $env:SystemRoot "System32\curl.exe"
     if (Test-Path $curl) {
-        $curlArgs = @("-fsSL", "--retry", "3", "--retry-delay", "5", "--connect-timeout", "30",
+        $curlArgs = @("-fsSL", "--retry", "4", "--retry-delay", "5", "--retry-all-errors", "--connect-timeout", "30",
                   "--max-time", "$TimeoutSec", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "-o", $OutFile)
         if ($Referer) { $curlArgs += @("-e", $Referer) }
         & $curl @curlArgs $Uri
-        if ($LASTEXITCODE -ne 0) { throw "curl.exe failed (exit $LASTEXITCODE) downloading $Uri" }
-    } else {
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "    curl.exe exit $LASTEXITCODE for $Uri - retrying with Invoke-WebRequest." "Yellow"
+            $curl = $null
+        }
+    }
+    if (-not $curl -or -not (Test-Path $curl)) {
         $old = $ProgressPreference
         $ProgressPreference = "SilentlyContinue"
         $headers = @{}
